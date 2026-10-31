@@ -7,3 +7,11 @@ __pycache__/
 # 本地数据/密钥绝不入库
 *.db
 keys.json
+
+config.json
+*.db-wal
+*.db-shm
+decrypted/
+snapshots/
+decoded_voices/
+voice_transcriptions.json

@@ -36,6 +36,17 @@ def fingerprint(path):
     return [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
 
 
+def source_fingerprint(path):
+    """Track DB and WAL together, including WAL creation/deletion."""
+    path = Path(path)
+    wal = Path(str(path) + '-wal')
+    try:
+        wal_meta = fingerprint(wal)
+    except FileNotFoundError:
+        wal_meta = None
+    return {'db': fingerprint(path), 'wal': wal_meta}
+
+
 def safe_child(root, relative):
     rel = Path(relative)
     if rel.is_absolute() or '..' in rel.parts or not rel.parts:
@@ -146,7 +157,7 @@ def publish(data_dir, output, summary):
         valid = isinstance(result, dict) and result.get('ok') is True
         if valid:
             try:
-                if fingerprint(source) != original:
+                if (source_fingerprint(source) if isinstance(original, dict) else fingerprint(source)) != original:
                     raise RuntimeError('source changed during refresh')
                 fingerprint(target)
                 os.chmod(target, 0o600)
@@ -267,7 +278,9 @@ def source_status(value, storage):
         for p in storage.rglob('*.db'):
             if len(observed) >= MAX_FILES:
                 raise RuntimeError('source bound exceeded')
-            observed[str(p.relative_to(storage))] = fingerprint(p)
+            rel = str(p.relative_to(storage))
+            previous = value.get('source_files', {}).get(rel)
+            observed[rel] = source_fingerprint(p) if isinstance(previous, dict) else fingerprint(p)
         same = observed == value.get('source_files')
         return {'current_source_id': current_id, 'source_check': 'unchanged-db-metadata' if same else 'changed-db-metadata'}
     except (OSError, RuntimeError):

@@ -1,90 +1,62 @@
-# vchat
+# 予之境 vchat — 缓存密钥只读版
 
-> 微信本地数据查询 / 解密 / 导出 CLI。予之境内部工具，`group-daily`、`group-activity-base` 等技能的微信数据底座。
+微信本地数据查询、缓存解密与导出 CLI，版本 `2.0.1+yuzhijing.cached`。
 
-> ## ⚠️ 免责声明 · Personal Learning Only
->
-> **本项目仅用于个人学习与研究目的。**
->
-> 1. 工具只在用户**本机**上操作自己已登录的微信账号的本地数据库。所有处理在本地完成，**不上传任何数据**。
-> 2. 用户**只能处理自己拥有合法访问权的数据**。严禁未经他人同意访问他人微信账号 / 严禁商业批量采集 / 严禁监控他人 / 严禁违反《网络安全法》《个人信息保护法》《数据安全法》及微信用户协议。
-> 3. 不提供任何形式的明示或暗示担保。**使用者自行承担一切后果与法律责任**。
-> 4. 微信、WeChat、SQLCipher、WCDB 等名称归其各自持有人所有。本项目与腾讯公司、Zetetic 等公司或开源项目无任何关联，亦未获其授权。
-
----
-
-```
-$ vchat ls 5
-最近 5 个会话：
-  [2026-05-12 00:59] 示例群1              📬1
-  [2026-05-12 00:56] 示例群2
-  [2026-05-12 00:52] 示例好友A
-```
-
-## 能做什么
-
-- **一键解密**本机微信本地数据库（`sudo vchat setup`）
-- **查询 / 搜索 / 导出**：聊天记录 / 联系人 / 群成员 / 朋友圈 / 收藏 / 转账 / 表情包 / 公众号 / 视频号 / 企业微信
-- **语音转写**：SILK → Whisper 本地转文字
-- **图片解密**：聊天附件 + 朋友圈图片 V1/V2/XOR 格式自适应
-- **JSON 输出**：所有子命令支持 `--json`，方便给 AI Agent / 脚本消费
-- **实时监听**：`vchat watch` tail -f 风格看新消息
-- **shell completion**：bash / zsh / fish 全支持
-
----
+**本版本只使用本人已有的有效缓存密钥或解密快照。不会修改微信签名、扫描进程内存、注入或自动关闭／重启微信。** `setup`、`key`、`image-key` 已禁用，底层实现和原生扫描器也已移除。无密钥的新客户不能通过本版本首次提取密钥。
 
 ## 安装
 
-要求：macOS（Apple Silicon / Intel 均可）+ 微信桌面版已登录 + Python 3。
-
-### 让 Agent 自动安装（推荐）
-
-把下面这句话贴给 Claude Code、Codex 或其他 AI Agent：
-
-> **帮我安装 https://github.com/zlu761573-eng/yuzhijing-wechat-cli 里的 vchat CLI（微信本地数据查询 / 解密工具）。按它 README 走：clone 仓库 → cd yuzhijing-wechat-cli → bash install.sh → pip3 install cryptography zstandard → sudo vchat setup。过程中需要我输一次 sudo 密码，解密时保持微信桌面版开着并已登录。装完跑 vchat doctor 和 vchat ls 20 给我看结果，再用三五句话告诉我最常用的命令。**
-
-Agent 会自动跑完全程。需要你亲自介入的只有两处：
-
-- 输一次 sudo 密码（解密要读微信进程内存）
-- setup / decrypt 运行时，微信桌面版保持开着 + 已登录状态
-
-### 手动安装
+需要 Python 3；已有数据必须属于本人并具有访问授权。安装无需 sudo，也无需启动微信。
 
 ```bash
 git clone https://github.com/zlu761573-eng/yuzhijing-wechat-cli.git
 cd yuzhijing-wechat-cli
 bash install.sh
-pip3 install cryptography zstandard
-sudo vchat setup
+python3 -m pip install cryptography zstandard
+vchat --version
+vchat doctor
 ```
 
-装完验证：
+给 Agent 的安装指令：
+
+> 安装本仓库的缓存密钥只读版 vchat。先检查 Python 和依赖，再运行 install.sh、vchat --version 和 vchat doctor。只使用本人已有数据；缺少密钥或快照时说明缺项并停止。不要使用旧版 setup、key、image-key、sudo 提权、重签名、注入或任何进程扫描工具。
+
+旧用户升级代码不会自动还原以前已改动过的微信应用。若旧版曾修改签名，应单独核对官方应用完整性；不要把代码升级当成原包修复。
+
+## 已有密钥／数据的使用方式
+
+默认数据目录 `~/.vchat/data`；可用 `VCHAT_DATA_DIR` 显式指定。`keys.json` 与图片 `config.json` 属于本机凭据，请保留在数据目录中，不要提交仓库或交给他人。
 
 ```bash
-vchat doctor      # 检查数据完整性
-vchat ls 20       # 最近 20 个会话
-vchat --help      # 看全部 60+ 子命令
+# 仅从已有 keys.json 读取；即使省略 --cached-only 也不会扫描进程
+vchat decrypt --cached-only --snapshot-root ~/.vchat/snapshots
+vchat doctor
+vchat ls 20
+vchat history "某群" -n 200
+vchat --json history "某人" -n 50
+vchat export "某人" --md
+vchat corpus stats
+vchat --help
 ```
 
----
+缺少缓存、缓存无效或零匹配时停止。部分覆盖时只解密已匹配库并列出缺项，不改写密钥缓存，不代表完整同步。图片也仅使用已有图片密钥；缺少密钥时报告不可用。
 
-## 常用命令
+`watch` 只监听已解密数据，不负责获取或刷新密钥。数据结构见 [DATA_LAYOUT.md](docs/DATA_LAYOUT.md)。
+
+## 输出保护与范围
+
+终端、JSON、NDJSON 分页导出、JSON/Markdown 文件会过滤常见密钥、token、ticket、Cookie、Authorization 字段、XML 凭据和 URL 查询参数。不可解码消息的原始二进制不再导出。导出文件使用 0600 权限。
+
+这是凭据过滤，不是聊天匿名化：姓名、微信 ID、聊天正文仍可能是个人信息。不要公开原始数据库、缓存或导出文件。过滤改变了导出内容，不适合作为逐字节原始备份。
+
+查询、缓存解密在本地运行；某些显式功能（如表情下载、首次下载语音模型）会访问网络，不属于纯离线查询。当前版本没有新增上传功能。
+
+## 上游与验证
+
+已核对 [上游 2026-10-21 提交](https://github.com/xiangruiai/xiangrui-toolkit/commit/4d7e873df5cdc835905d60bda7dc5b2223cb61f0)：其 vchat 目录与 9 月 20 日相同，不能把工具集更新称为微信 CLI 新版修复。此版本保留予之境快照／语料导出能力，并加入缓存模式、输出保护和本机已验证的分片读取修正。详见 [变更记录](CHANGELOG.md) 与 [安装风险核查](docs/INSTALL_RISK_AUDIT.md)。
 
 ```bash
-vchat ls 20                          # 最近 20 个会话
-vchat search "关键词"                 # 全库搜消息
-vchat history "某群" -n 200          # 看某群最近 200 条
-vchat export "某人" --md             # 导出聊天为 markdown
-vchat watch --chat "某群"            # 实时监听某群新消息
-vchat sns-ls 30                      # 朋友圈最近 30 条
-vchat stats-top-groups               # 群发言量排行
-vchat group-members "某群" --avatars # 导出群成员 + 头像
+python3 -m unittest discover -s tests -v
 ```
 
-所有命令加 `--json` 输出结构化数据，方便喂给 AI / 脚本。
-
----
-
-## License
-
-MIT（附个人学习限定条款），详见 [LICENSE](LICENSE)。
+仅用于合法授权数据的个人学习研究；与腾讯无关联或授权，不承诺无账号风控。协议见 [LICENSE](LICENSE)。

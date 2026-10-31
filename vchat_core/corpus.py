@@ -342,9 +342,10 @@ def _item(row, table, account, names, conversations, sender_map):
             'raw_create_time': get('create_time'), 'server_id': str(server) if type(server) is int else None,
             'source_locator': {'shard': table['shard'], 'table': table['table'], 'row_key': row['__corpus_key'], 'local_id': get('local_id')},
             'identity_stability': stable_scope}
-    if binary is not None: item['raw_content_base64'] = binary
+    if binary is not None: item['raw_content_omitted'] = True
     if 'message_content' not in keys: item['content_state'] = 'content-column-unavailable'
-    return item
+    from .privacy import redact
+    return redact(item)
 
 
 @contextlib.contextmanager

@@ -162,10 +162,15 @@ def v2_decrypt(path: Path, out_path: Optional[Path] = None,
         if aes_key is None:
             return None, None
         if isinstance(aes_key, str):
-            aes_key_b = aes_key.encode("ascii")[:16]
+            # The native scanner returns 32 hex characters (16 bytes).
+            # Preserve the legacy 16-character ASCII form without truncation.
+            try:
+                aes_key_b = bytes.fromhex(aes_key) if len(aes_key) == 32 else aes_key.encode("ascii")
+            except (ValueError, UnicodeError):
+                return None, None
         else:
-            aes_key_b = aes_key[:16]
-        if len(aes_key_b) < 16:
+            aes_key_b = aes_key
+        if len(aes_key_b) != 16:
             return None, None
 
     if isinstance(xor_key, str):
@@ -189,6 +194,8 @@ def v2_decrypt(path: Path, out_path: Optional[Path] = None,
     offset += aligned
 
     raw_end = len(data) - xor_size
+    if raw_end < offset or len(dec_aes) != aes_size:
+        return None, None
     raw_data = data[offset:raw_end] if offset < raw_end else b""
 
     xor_data = data[raw_end:]
@@ -196,11 +203,13 @@ def v2_decrypt(path: Path, out_path: Optional[Path] = None,
 
     plain = dec_aes + raw_data + dec_xor
     fmt = detect_format(plain[:16])
+    if fmt == "bin":
+        return None, None
 
     if out_path is None:
         # 去掉 _t / _h 后缀
         base = str(path)
-        for suf in (".dat", "_t.dat", "_h.dat"):
+        for suf in ("_t.dat", "_h.dat", ".dat"):
             if base.endswith(suf):
                 base = base[:-len(suf)]
                 break

@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 
 
-__version__ = "2.0.0"
-__version_info__ = (2, 0, 0)
+__version__ = "2.0.1+yuzhijing.cached"
+__version_info__ = (2, 0, 1)
 
 
 def get_data_dir() -> Path:
