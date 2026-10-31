@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 MASK = '[REDACTED]'
-_NAMES = r'(?:[\w:.-]*(?:aes[_-]?key|token|ticket|password|passwd|secret|cookie|authorization)[\w:.-]*|(?:api|private|encryption|decrypt|access|session)[_-]?key|key|auth|raw_content_base64|cdn[\w.-]*url)'
+_NAMES = r'(?:[\w:.-]*(?:aes[_-]?key|token|ticket|password|passwd|secret|cookie|authorization)[\w:.-]*|(?:api|private|encryption|encrypt|decryption|decrypt|access|session|auth|db|raw|image)[_-]?key(?:[_-]?hex)?|key(?:[_-]?hex)?|skey|wxsid|passphrase|auth|raw_content_base64|cdn[\w.-]*url)'
 _FIELD = re.compile(r'(?i)^' + _NAMES + r'$')
 _ATTR = re.compile(r'(?is)(?<![\w.-])(' + _NAMES + r')(\s*[=:]\s*)(["\'])(.*?)\3')
 _TAG = re.compile(r'(?is)(<(' + _NAMES + r')\b[^>]*>).*?(</\2\s*>)')

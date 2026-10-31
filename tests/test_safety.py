@@ -63,6 +63,15 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(keys.read_bytes(),before)
             self.assertEqual(set(decrypt.call_args.args[1]),{str(a)})
 
+    def test_decrypt_error_redacts_but_preserves_reason(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);db=root/'a.db'
+            with patch.object(pipeline.crypto,'decrypt_db',side_effect=RuntimeError('source changed; token='+SECRET)):
+                value=pipeline.decrypt_all(root,{str(db):'a'*64},root/'out')['a.db']
+            self.assertNotIn(SECRET,value['err'])
+            self.assertIn('source changed',value['err'])
+            self.assertEqual(value['error_type'],'RuntimeError')
+
     def test_missing_invalid_and_wrong_cache_fail_before_decrypt(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);db=root/'a.db';db.touch();cache=root/'keys.json'
@@ -83,7 +92,7 @@ class SafetyTests(unittest.TestCase):
         for value in fixtures:
             with self.subTest(value=value):
                 self.assertNotIn(SECRET,privacy.redact_text(value))
-        result=privacy.redact({'api_key':SECRET,'values':[{'token':SECRET},XML],'local_id':42,'text':'会议明天10点'})
+        result=privacy.redact({'auth_key':SECRET,'key_hex':SECRET,'skey':SECRET,'passphrase':SECRET,'api_key':SECRET,'values':[{'token':SECRET},XML],'local_id':42,'text':'会议明天10点'})
         self.assertNotIn(SECRET,json.dumps(result))
         self.assertEqual(result['text'],'会议明天10点');self.assertEqual(result['local_id'],42)
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import crypto
+from .privacy import redact_text
 
 
 WX_CONTAINER_MACOS = Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
@@ -120,7 +121,7 @@ def decrypt_all(db_storage: Path, key_map: Dict[str, str], out_root: Path) -> Di
             info = crypto.decrypt_db(enc_path, out_path, key_hex)
             results[str(rel)] = {"ok": True, **info}
         except Exception as e:
-            results[str(rel)] = {"ok": False, "err": "database decryption failed (" + type(e).__name__ + ")"}
+            results[str(rel)] = {"ok": False, "err": redact_text(str(e)), "error_type": type(e).__name__}
     return results
 
 
