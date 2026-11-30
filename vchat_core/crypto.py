@@ -74,7 +74,7 @@ def decrypt_page(page_data: bytes, page_num: int, enc_key: bytes, mac_key: bytes
 
     # 微信消息分片可能包含未分配的稀疏页。该页在磁盘上保持全零，
     # 没有 IV/HMAC；将其视为空白页，不能因为它没有认证尾部而中断整库解密。
-    if not any(page_data):
+    if not any(page_data) and not is_first_page:
         return bytes(PAGE_SIZE)
 
     if is_first_page:
@@ -129,7 +129,7 @@ def _decrypt_base_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
     output_path = Path(output_path)
 
     size = encrypted_path.stat().st_size
-    if size % PAGE_SIZE != 0:
+    if size < PAGE_SIZE or size % PAGE_SIZE != 0:
         raise ValueError(f"db 大小 {size} 不是 {PAGE_SIZE} 的整数倍 — 可能不是 SQLCipher db 或被截断")
     n_pages = size // PAGE_SIZE
     if max_pages is not None:
@@ -146,7 +146,7 @@ def _decrypt_base_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
         for pg in range(1, n_pages + 1):
             page = inp.read(PAGE_SIZE)
             if len(page) != PAGE_SIZE:
-                break  # 文件末尾对不齐
+                raise ValueError(f'db 在读取期间截断 page={pg}')
             plain = decrypt_page(page, pg, raw_key, mac_key, is_first_page=(pg == 1))
             out.write(plain)
 
@@ -155,6 +155,35 @@ def _decrypt_base_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
         "salt_hex": salt.hex(),
         "verified": True,
     }
+
+
+def _capture_source(source: Path, copied: Path, attempts: int = 3):
+    """Capture DB and WAL together; retry only while copying the live pair."""
+    import os
+    import shutil
+    import time
+    from .snapshot import source_fingerprint
+
+    copied_wal = Path(str(copied) + '-wal')
+    for attempt in range(1, attempts + 1):
+        try:
+            before = source_fingerprint(source)
+            shutil.copyfile(source, copied)
+            os.chmod(copied, 0o600)
+            if before['wal'] is not None:
+                shutil.copyfile(str(source) + '-wal', copied_wal)
+                os.chmod(copied_wal, 0o600)
+            else:
+                copied_wal.unlink(missing_ok=True)
+            if (source_fingerprint(source) == before
+                    and copied.stat().st_size == before['db'][2]
+                    and (before['wal'] is None or copied_wal.stat().st_size == before['wal'][2])):
+                return before, attempt
+        except FileNotFoundError:
+            pass
+        if attempt < attempts:
+            time.sleep(0.05)
+    raise RuntimeError('source changed while copying DB/WAL after three attempts')
 
 
 def decrypt_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
@@ -169,26 +198,17 @@ def decrypt_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
     import sqlite3
     import subprocess
     import tempfile
-    from .snapshot import source_fingerprint
-
     key = bytes.fromhex(raw_key_hex.replace(' ', ''))
     if len(key) != 32:
         raise ValueError('invalid raw key length')
     source, output = Path(encrypted_path), Path(output_path)
     if max_pages is not None:
         raise ValueError('partial database export is not a valid snapshot')
-    before = source_fingerprint(source)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.vchat-decrypt-', dir=output.parent) as tmp:
         tmp = Path(tmp)
         copied, plain = tmp/'source.db', tmp/'plain.db'
-        shutil.copyfile(source, copied)
-        os.chmod(copied, 0o600)
-        if before['wal'] is not None:
-            shutil.copyfile(str(source)+'-wal', str(copied)+'-wal')
-            os.chmod(str(copied)+'-wal', 0o600)
-        if source_fingerprint(source) != before:
-            raise RuntimeError('source changed while copying DB/WAL')
+        before, capture_attempts = _capture_source(source, copied)
         has_wal = before['wal'] is not None and before['wal'][2] > 0
         if has_wal:
             binary = shutil.which('sqlcipher')
@@ -217,14 +237,15 @@ def decrypt_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
             checks = conn.execute('PRAGMA integrity_check').fetchall()
         if checks != [('ok',)]:
             raise RuntimeError('decrypted database integrity check failed')
-        if source_fingerprint(source) != before:
-            raise RuntimeError('source changed during DB/WAL export')
         size = plain.stat().st_size
         if output.is_symlink():
             raise RuntimeError('output cannot be a symlink')
         os.replace(plain, output)
+    from .snapshot import fingerprint
     return {'pages': size // PAGE_SIZE, 'verified': True,
-            'wal_included': has_wal, 'method': method}
+            'wal_included': has_wal, 'method': method,
+            'capture_attempts': capture_attempts,
+            'stable_capture': {'version': 1, 'source': before, 'output': fingerprint(output)}}
 
 
 def quick_verify_key(encrypted_path: Path, raw_key_hex: str) -> bool:

@@ -100,16 +100,16 @@ def cmd_corpus(args):
     from vchat_core.output import emit
     try:
         if args.action == 'stats':
-            value = corpus.stats(DATA_DIR, since=args.since, until=args.until)
+            value = corpus.stats(DATA_DIR, since=args.since, until=args.until, conversation=getattr(args, 'conversation', None))
         elif args.stream or args.pages is not None:
-            for value in corpus.iter_export(DATA_DIR, cursor=args.cursor, limit=args.limit, pages=args.pages, since=args.since, until=args.until):
+            for value in corpus.iter_export(DATA_DIR, cursor=args.cursor, limit=args.limit, pages=args.pages, since=args.since, until=args.until, conversation=getattr(args, 'conversation', None)):
                 # One complete JSON frame per line; flush lets the receiver
                 # durably commit this page before requesting/reading the next.
                 sys.stdout.write(json.dumps(redact(value), ensure_ascii=False, separators=(',', ':')) + '\n')
                 sys.stdout.flush()
             return
         else:
-            value = corpus.export(DATA_DIR, cursor=args.cursor, limit=args.limit, since=args.since, until=args.until)
+            value = corpus.export(DATA_DIR, cursor=args.cursor, limit=args.limit, since=args.since, until=args.until, conversation=getattr(args, 'conversation', None))
     except (RuntimeError, OSError, ValueError, sqlite3.Error) as error:
         # Do not echo arbitrary DB text or SQLite identifiers as diagnostics.
         message = str(error) if isinstance(error, RuntimeError) else '微信语料快照读取失败或达到时限，未推进导出游标'
@@ -458,17 +458,22 @@ def cmd_files(args):
     target_tables = [tables[kind]] if kind != "all" else list(tables.values())
 
     cfg_path = PROJECT_DIR / "config.json"
-    if cfg_path.exists():
-        cfg = json.loads(cfg_path.read_text())
-        wxid_dir = _P(cfg["db_dir"]).parent
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    if cfg.get('db_dir'):
+        storage = _P(cfg['db_dir'])
     else:
         from vchat_core.decrypt_pipeline import find_db_storage
         storage = find_db_storage()
         if storage is None:
             print("无法定位当前账号 db_storage，附件路径不可用", file=sys.stderr)
             sys.exit(2)
-        cfg = {}
-        wxid_dir = storage.parent
+    from vchat_core.snapshot import active
+    snapshot = active(DATA_DIR)
+    source_id = 'wechat-local-source:' + hashlib.sha256(str(storage.resolve()).encode()).hexdigest()
+    if snapshot and snapshot['source_identity']['id'] != source_id:
+        print('附件账号与当前快照来源不一致，停止读取', file=sys.stderr)
+        sys.exit(69)
+    wxid_dir = storage.parent
     aes_key = cfg.get("image_aes_key")
     xor_key = cfg.get("image_xor_key", 0x88)
 
@@ -1582,6 +1587,33 @@ def cmd_tags(args):
         print("\n注：基于 extra_buffer protobuf 启发式扫描；精确度有限。")
 
 
+def cmd_shared_history(args):
+    """Resolve only the history attachment referenced by one group message."""
+    import hashlib
+    from vchat_core.contacts import resolve_chat_context
+    from vchat_core.decrypt_pipeline import find_db_storage
+    from vchat_core.shared_history import inspect_shared_history
+    from vchat_core.snapshot import active
+    ctx = resolve_chat_context(args.group)
+    if not ctx or not ctx['username'].endswith('@chatroom'):
+        print('必须提供可解析的群聊', file=sys.stderr)
+        sys.exit(2)
+    cfg_path = DATA_DIR / 'config.json'
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    storage = Path(cfg['db_dir']) if cfg.get('db_dir') else find_db_storage()
+    if storage is None:
+        print('当前账号数据目录不可用', file=sys.stderr)
+        sys.exit(69)
+    snapshot = active(DATA_DIR)
+    identity = 'wechat-local-source:' + hashlib.sha256(str(storage.resolve()).encode()).hexdigest()
+    if not snapshot or snapshot['source_identity']['id'] != identity:
+        print('账号目录与当前快照来源不一致，停止读取附件', file=sys.stderr)
+        sys.exit(69)
+    result = inspect_shared_history(ctx['username'], args.local_id, storage.parent,
+                                    output_dir=args.output if args.export else None)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def cmd_group_info(args):
     """群详情：群主 + 公告 + 公告作者 + 公告时间 + 成员数"""
     check_freshness()
@@ -2323,7 +2355,7 @@ def cmd_completion(args):
         "miniprogram", "external-contacts",
         "revoked", "unread", "tags-ls", "tags-members",
         "group-info", "group-members", "msg-resource", "deleted-sessions",
-        "completion",
+        "completion", "corpus", "shared-history",
     ])
     cmd_list = " ".join(cmds)
     if args.shell == "bash":
@@ -2418,8 +2450,8 @@ def main():
 
     p = argparse.ArgumentParser(
         prog="vchat",
-        description="vchat — 微信本地数据查询、解密、导出 CLI（万涂幻象出品 · 个人学习用途）",
-        epilog="详见 README.md · https://github.com/xiangruiai/vantasma-toolkit",
+        description="予之境 vchat — 微信本地数据查询、缓存解密、导出 CLI（个人学习用途）",
+        epilog="详见 README.md · https://github.com/zlu761573-eng/yuzhijing-wechat-cli",
     )
     p.add_argument("--version", action="version", version=f"vchat {__version__}")
     p.add_argument("--json", dest="json_out", action="store_true",
@@ -2718,6 +2750,13 @@ def main():
     sp.add_argument("-n", type=int)
     sp.set_defaults(func=lambda a: (setattr(a, "action", "members"), cmd_tags(a)))
 
+    sp = sub.add_parser('shared-history', help='核查指定群消息引用的本地共享历史附件')
+    sp.add_argument('group')
+    sp.add_argument('--local-id', type=int, required=True)
+    sp.add_argument('--export', action='store_true', help='导出已校验 XML 并过滤凭据；二进制只报告状态')
+    sp.add_argument('-o', '--output', default='./shared-history')
+    sp.set_defaults(func=cmd_shared_history)
+
     sp = sub.add_parser("group-info", help="群详情（群主/公告/成员数）")
     sp.add_argument("group")
     sp.set_defaults(func=cmd_group_info)
@@ -2739,6 +2778,7 @@ def main():
     stats_parser = cp.add_parser('stats', help='统计全部已发布消息分片的条数与时间跨度')
     stats_parser.add_argument('--since', default=None, help='含时区 ISO 时间，包含创建时间起点；省略表示无下界')
     stats_parser.add_argument('--until', default=None, help='含时区 ISO 时间，不包含创建时间终点；省略表示无上界')
+    stats_parser.add_argument('--conversation', default=None, help='精确联系人或群 ID；仅扫描该会话')
     stats_parser.set_defaults(func=cmd_corpus)
     export_parser = cp.add_parser('export', help='分页遍历全部消息表；页数不限制总语料')
     export_parser.add_argument('--cursor', default=None, help='上一页 next_cursor；仅对同一快照有效')
@@ -2747,6 +2787,7 @@ def main():
     export_parser.add_argument('--pages', type=int, default=None, help='本次最多输出 N 个 NDJSON 页；可继续最后游标')
     export_parser.add_argument('--since', default=None, help='按消息创建时间包含此起点；与游标绑定，窗口外旧编辑需全量复核')
     export_parser.add_argument('--until', default=None, help='按消息创建时间不包含此终点；与游标绑定')
+    export_parser.add_argument('--conversation', default=None, help='精确联系人或群 ID；与游标绑定')
     export_parser.set_defaults(func=cmd_corpus)
 
     args = p.parse_args()
@@ -2767,7 +2808,7 @@ def main():
     if args.no_color:
         disable_color()
 
-    NATIVE_JSON = {"ls", "info", "doctor", "group-members", "history", "decrypt", "corpus", "images", "image-key"}
+    NATIVE_JSON = {"ls", "info", "doctor", "group-members", "history", "decrypt", "corpus", "images", "image-key", "shared-history"}
 
     def _run(args):
         if not getattr(args, "json_out", False) or args.cmd in NATIVE_JSON:

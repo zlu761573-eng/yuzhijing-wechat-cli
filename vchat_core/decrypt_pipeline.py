@@ -177,6 +177,11 @@ def full_pipeline(scanner: Path, data_dir: Path,
     actual_output = output_root if output_root is not None else data_dir / 'decrypted'
     print(f"▶ 解密 → {actual_output}", file=sys.stderr)
     results = decrypt_all(storage, key_map, actual_output)
+    if source_fingerprints is not None:
+        for rel, result in results.items():
+            captured = result.get('stable_capture')
+            if result.get('ok') is True and isinstance(captured, dict):
+                source_fingerprints[rel] = captured['source']
     ok = sum(1 for v in results.values() if v.get("ok"))
     fail = matched - ok
 

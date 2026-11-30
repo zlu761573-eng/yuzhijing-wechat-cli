@@ -157,7 +157,14 @@ def publish(data_dir, output, summary):
         valid = isinstance(result, dict) and result.get('ok') is True
         if valid:
             try:
-                if (source_fingerprint(source) if isinstance(original, dict) else fingerprint(source)) != original:
+                captured = result.get('stable_capture')
+                if captured is not None:
+                    if (not isinstance(captured, dict) or captured.get('version') != 1
+                            or captured.get('source') != original
+                            or result.get('verified') is not True
+                            or captured.get('output') != fingerprint(target)):
+                        raise RuntimeError('invalid stable capture')
+                elif (source_fingerprint(source) if isinstance(original, dict) else fingerprint(source)) != original:
                     raise RuntimeError('source changed during refresh')
                 fingerprint(target)
                 os.chmod(target, 0o600)
