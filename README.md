@@ -12,20 +12,37 @@
 
 ## 安装
 
-需要 Python 3；已有数据必须属于本人并具有访问授权。安装无需 sudo，也无需启动微信。
+需要 macOS 或 Linux、git、Python 3.9+，安装时能联网下载 Python 依赖；已有数据必须属于本人并具有访问授权。安装无需 sudo，也无需启动微信。
 
 ```bash
 git clone https://github.com/zlu761573-eng/yuzhijing-wechat-cli.git
 cd yuzhijing-wechat-cli
 bash install.sh
-python3 -m pip install cryptography zstandard
-vchat --version
-vchat doctor
+~/.local/bin/vchat --version
+~/.local/bin/vchat doctor
 ```
+
+`install.sh` 做三件事：
+
+1. 在 `~/.local/share/vchat/venv` 建独立虚拟环境，装好 `cryptography`、`zstandard`。**不要再手动 `pip install` 到系统 Python**：Homebrew 和新版 Linux 的 Python 会报 `externally-managed-environment` 拒绝安装（PEP 668），这是旧版安装说明一直失败的主要原因。
+2. 在 `~/.local/bin/vchat` 写入启动器，固定用上面的虚拟环境运行。
+3. `~/.local/bin` 不在 PATH 时，写入 `~/.zshrc`（bash 为 `~/.bash_profile` 或 `~/.bashrc`）。**当前终端要新开窗口后才能直接输入 `vchat`**，在此之前用完整路径 `~/.local/bin/vchat`。不想改 shell 配置时用 `VCHAT_NO_PATH_EDIT=1 bash install.sh`。
+
+`vchat doctor` 显示 “decrypted 不存在”（退出码 66）表示程序已装好，只是这台电脑还没有本人的解密数据，不是安装失败。
+
+| 现象 | 处理 |
+|---|---|
+| `command not found: vchat` | 新开终端；或运行 `export PATH="$HOME/.local/bin:$PATH"`；或用 `~/.local/bin/vchat` |
+| `git clone` 要求登录 | 仓库当前不是公开状态，需要维护者授权 |
+| `没找到 python3` | macOS 运行 `xcode-select --install`；Linux 安装 `python3` 和 `python3-venv` |
+| `依赖安装失败` | 检查网络；国内可先 `export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple` 再重跑 `bash install.sh` |
+| 按旧说明装过 | `git pull && bash install.sh`，启动器会替换旧的软链 |
+
+更新：`cd yuzhijing-wechat-cli && git pull && bash install.sh`。卸载：删除 `~/.local/bin/vchat`、`~/.local/share/vchat/` 和仓库目录；`~/.vchat/data` 是你自己的数据，自行决定是否保留。
 
 给 Agent 的安装指令：
 
-> 安装本仓库的缓存密钥只读版 vchat。先检查 Python 和依赖，再运行 install.sh、vchat --version 和 vchat doctor。只使用本人已有数据；缺少密钥或快照时说明缺项并停止。不要使用旧版 setup、key、image-key、sudo 提权、重签名、注入或任何进程扫描工具。
+> 安装本仓库的缓存密钥只读版 vchat：clone 后运行 bash install.sh，再运行 ~/.local/bin/vchat --version 和 ~/.local/bin/vchat doctor。不要手动 pip install 到系统 Python。只使用本人已有数据；缺少密钥或快照时说明缺项并停止。不要使用旧版 setup、key、image-key、sudo 提权、重签名、注入或任何进程扫描工具。
 
 旧用户升级代码不会自动还原以前已改动过的微信应用。若旧版曾修改签名，应单独核对官方应用完整性；不要把代码升级当成原包修复。
 

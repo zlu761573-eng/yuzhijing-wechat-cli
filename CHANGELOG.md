@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.1.0+yuzhijing.cached · 安装修复 — 2026-12-09
+
+- 修复按 README 安装总是失败：旧说明要求 `python3 -m pip install` 到系统 Python，Homebrew／新版 Linux Python 按 PEP 668 拒绝（`externally-managed-environment`）；`install.sh` 改为在 `~/.local/share/vchat/venv` 建虚拟环境并装 `cryptography`、`zstandard`。
+- `~/.local/bin/vchat` 从软链改为固定使用该虚拟环境的启动器；`~/.local/bin` 不在 PATH 时写入 shell 配置（`VCHAT_NO_PATH_EDIT=1` 跳过），README 验证步骤改用完整路径，避免当前终端 `command not found`。
+- 修复 macOS 自带 bash 3.2 下 `$RC）` 被当作变量名一部分导致输出乱码。
+- 增加 Python 3.9+ 检查、依赖安装失败提示、常见问题表、更新与卸载说明。版本号与功能不变。
+
 ## 2.1.0+yuzhijing.cached — 2026-11-30
 
 基线：予之境 `7ab88531c1dd5c07dff6704a12a17452905be367`。对比上游公开同步提交 `08bfad2ee3645b28e11412ce5daa830c3ec2947b`（2026-11-11，vchat 树 `db6cfa0c3c7ff7efdb048a9922661afabe94feeb`）。

@@ -154,10 +154,16 @@ class SafetyTests(unittest.TestCase):
 
     def test_install_has_no_recovery_side_effects(self):
         with tempfile.TemporaryDirectory() as td:
-            env={**os.environ,'HOME':td,'VCHAT_DATA_DIR':td+'/data','WECHAT_DECRYPT_PATH':''}
+            env={**os.environ,'HOME':td,'VCHAT_DATA_DIR':td+'/data','WECHAT_DECRYPT_PATH':'','VCHAT_SKIP_DEPS':'1','SHELL':'/bin/zsh','PATH':'/usr/bin:/bin'}
             out=subprocess.run(['bash',str(ROOT/'install.sh')],env=env,text=True,capture_output=True)
-            self.assertEqual(out.returncode,0,out.stderr)
-            self.assertEqual((Path(td)/'.local/bin/vchat').resolve(),ROOT/'vchat')
+            self.assertEqual(out.returncode,0,out.stdout+out.stderr)
+            launcher=Path(td)/'.local/bin/vchat'
+            self.assertFalse(launcher.is_symlink())
+            self.assertIn(str(ROOT/'vchat'),launcher.read_text())
+            self.assertIn('.local/bin',(Path(td)/'.zshrc').read_text())
+            ver=subprocess.run([str(launcher),'--version'],env=env,text=True,capture_output=True)
+            self.assertEqual(ver.returncode,0,ver.stderr)
+            self.assertIn('yuzhijing',ver.stdout)
             self.assertNotIn('sudo vchat',out.stdout)
             self.assertFalse((Path(td)/'data').exists())
 
