@@ -5,7 +5,6 @@
 """
 
 import json
-from .privacy import redact, redact_text
 import os
 import sys
 from typing import Any, Callable, Optional
@@ -56,7 +55,6 @@ def emit(
         json_mode: 来自 args.json
         human: 一个把 payload 转人读字符串的函数。json_mode=False 时调用。
     """
-    payload = redact(payload)
     if json_mode:
         json.dump(payload, sys.stdout, ensure_ascii=False, indent=2, default=str)
         sys.stdout.write("\n")
@@ -65,18 +63,18 @@ def emit(
         # fallback：直接 print
         print(payload)
         return
-    print(redact_text(human(payload)))
+    print(human(payload))
 
 
 def err(msg: str) -> None:
     """统一错误输出（stderr + 红色）。"""
-    print(red(redact_text(msg)), file=sys.stderr)
+    print(red(msg), file=sys.stderr)
 
 
 def warn(msg: str) -> None:
-    print(yellow(redact_text(msg)), file=sys.stderr)
+    print(yellow(msg), file=sys.stderr)
 
 
 def info(msg: str) -> None:
     """进度/提示信息走 stderr。"""
-    print(redact_text(msg), file=sys.stderr)
+    print(msg, file=sys.stderr)

@@ -6,12 +6,6 @@
 子命令完整列表：vchat --help
 """
 import argparse
-import builtins
-from vchat_core.privacy import redact, redact_text, write_private_text
-
-def print(*args, **kwargs):
-    builtins.print(*(redact_text(str(arg)) for arg in args), **kwargs)
-
 import json
 import os
 import subprocess
@@ -41,7 +35,7 @@ def check_freshness(quiet=False):
     if not DECRYPTED.exists():
         print(
             f"❌ 数据目录不存在: {DECRYPTED}\n"
-            f"   请提供本人已有的解密快照或有效密钥缓存，再运行 `vchat decrypt`。",
+            f"   先跑 `sudo vchat setup` 一键解密。",
             file=sys.stderr,
         )
         sys.exit(66)
@@ -100,22 +94,22 @@ def cmd_corpus(args):
     from vchat_core.output import emit
     try:
         if args.action == 'stats':
-            value = corpus.stats(DATA_DIR, since=args.since, until=args.until, conversation=getattr(args, 'conversation', None))
+            value = corpus.stats(DATA_DIR, since=args.since, until=args.until, conversation=args.conversation)
         elif args.stream or args.pages is not None:
-            for value in corpus.iter_export(DATA_DIR, cursor=args.cursor, limit=args.limit, pages=args.pages, since=args.since, until=args.until, conversation=getattr(args, 'conversation', None)):
+            for value in corpus.iter_export(DATA_DIR, cursor=args.cursor, limit=args.limit, pages=args.pages, since=args.since, until=args.until, conversation=args.conversation):
                 # One complete JSON frame per line; flush lets the receiver
                 # durably commit this page before requesting/reading the next.
-                sys.stdout.write(json.dumps(redact(value), ensure_ascii=False, separators=(',', ':')) + '\n')
+                sys.stdout.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n')
                 sys.stdout.flush()
             return
         else:
-            value = corpus.export(DATA_DIR, cursor=args.cursor, limit=args.limit, since=args.since, until=args.until, conversation=getattr(args, 'conversation', None))
+            value = corpus.export(DATA_DIR, cursor=args.cursor, limit=args.limit, since=args.since, until=args.until, conversation=args.conversation)
     except (RuntimeError, OSError, ValueError, sqlite3.Error) as error:
         # Do not echo arbitrary DB text or SQLite identifiers as diagnostics.
         message = str(error) if isinstance(error, RuntimeError) else '微信语料快照读取失败或达到时限，未推进导出游标'
         failure = {'command': 'corpus ' + args.action, 'error': message}
         if getattr(args, 'stream', False) or getattr(args, 'pages', None) is not None:
-            sys.stdout.write(json.dumps(redact(failure), ensure_ascii=False, separators=(',', ':')) + '\n')
+            sys.stdout.write(json.dumps(failure, ensure_ascii=False, separators=(',', ':')) + '\n')
             sys.stdout.flush()
         else:
             emit(failure, json_mode=True)
@@ -222,8 +216,8 @@ def cmd_export(args):
         "message_count": len(messages),
         "messages": messages,
     }
-    write_private_text(Path(out_path),
-        json.dumps(redact(payload), ensure_ascii=False, indent=2, default=str),
+    Path(out_path).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
     print(f"✅ 导出 {len(messages)} 条消息 → {out_path}")
@@ -246,7 +240,7 @@ def cmd_sns_images(args):
     aes_key = cfg.get("image_aes_key")
     xor_key = cfg.get("image_xor_key", 0x88)
     if not aes_key:
-        print(f"config.json 缺 image_aes_key；本版本不获取密钥，仅可使用本人已有配置。", file=sys.stderr)
+        print(f"config.json 缺 image_aes_key。先跑: cd {PROJECT_DIR} && .venv/bin/python find_image_key_macos.py", file=sys.stderr)
         sys.exit(2)
 
     wxid_dir = Path(cfg["db_dir"]).parent  # xwechat_files/<wxid>/
@@ -408,7 +402,7 @@ def cmd_sns(args):
         for uname, p in parsed_rows:
             lines.append("---")
             lines.append(render(uname, p))
-        write_private_text(out_path,"\n".join(lines), encoding="utf-8")
+        out_path.write_text("\n".join(lines), encoding="utf-8")
         print(f"导出到 {out_path}（{len(parsed_rows)} 条）")
         return
 
@@ -417,18 +411,6 @@ def cmd_sns(args):
         return
     for uname, p in parsed_rows:
         print(render(uname, p))
-
-
-def cmd_images(args):
-    from vchat_core.images import run
-    try:
-        value = run(args, DATA_DIR)
-    except (RuntimeError, PermissionError) as error:
-        print(str(error), file=sys.stderr)
-        sys.exit(1)
-    print(json.dumps(redact(value), ensure_ascii=False, indent=2))
-    if args.export and (value['counts']['failed'] or value['counts']['missing-local-cache']):
-        sys.exit(1)
 
 
 def cmd_files(args):
@@ -506,6 +488,19 @@ def cmd_files(args):
         print(f"{ctx['display_name']} 没有匹配的 {kind} 类型附件")
         return
 
+    if getattr(args, 'recover_image_key', False):
+        from vchat_core.image_recovery import recover_image_key
+        selected = all_items[:args.n] if args.n is not None else all_items
+        samples = [item[5] for item in selected
+                   if item[0] == 'image_hardlink_info_v4' and item[5].is_file()]
+        result = recover_image_key(samples, cfg_path,
+                                   Path(__file__).resolve().parent / 'vchat_native/find_image_key_macos')
+        print('图片密钥恢复: ' + json.dumps(result, ensure_ascii=False))
+        if result['status'] not in ('recovered', 'key-already-configured'):
+            sys.exit(77 if result['status'] == 'process-read-denied' else 69)
+        cfg = json.loads(cfg_path.read_text())
+        aes_key = cfg.get('image_aes_key')
+
     if not args.export:
         print(f"{ctx['display_name']} 的附件（共 {len(all_items)} 项）:\n")
         for tbl, fname, fsize, mtime, month, full in all_items[:args.n if args.n is not None else 50]:
@@ -560,8 +555,6 @@ def cmd_files(args):
             fail += 1
             print(f"失败 {fname}: {type(e).__name__}")
     print(f"完成。{ok} ok / {fail} 失败 / {missing} 本地缺失 → {out_dir}")
-    if fail or missing:
-        sys.exit(1)
 
 
 def cmd_solitaire(args):
@@ -723,7 +716,7 @@ def cmd_fav(args):
             if title: lines.append(f"**{title}**")
             if preview: lines.append(preview)
             lines.append(f"\n<details><summary>raw XML</summary>\n\n```xml\n{content}\n```\n</details>\n")
-        write_private_text(out,"\n\n".join(lines), encoding="utf-8")
+        out.write_text("\n\n".join(lines), encoding="utf-8")
         print(f"导出 {len(parsed)} 条到 {out}")
         return
 
@@ -1283,7 +1276,7 @@ def cmd_avatar(args):
     from vchat_core import _compat as mcp_server
     db = mcp_server._cache.get(_os.path.join("head_image", "head_image.db"))
     if not db:
-        print("head_image.db 不可用；检查已有快照和缓存密钥的覆盖范围", file=sys.stderr)
+        print("DBCache 拿不到 head_image.db，可能 all_keys.json 过期，sudo wxrefresh", file=sys.stderr)
         sys.exit(2)
 
     out_dir = Path(args.output_dir or "~/Downloads").expanduser().resolve()
@@ -1363,7 +1356,7 @@ def cmd_doctor(args):
                   "missing_required": list(required.keys())}, json_mode=True)
         else:
             print(f"数据目录: {DATA_DIR}")
-            print(f"❌ {DECRYPTED} 不存在 — 请提供已有解密数据或有效缓存密钥")
+            print(f"❌ {DECRYPTED} 不存在 — 先跑 sudo vchat setup")
         sys.exit(EX_NOINPUT)
 
     payload = {"data_dir": str(DATA_DIR), "decrypted_dir": str(DECRYPTED),
@@ -2254,14 +2247,18 @@ def cmd_watch(args):
 
 
 def cmd_key(args):
-    from vchat_core.safety import blocked
-    blocked()
-
-
+    """恢复微信 4.1.8x 新增库的解密密钥（frida spawn 捕获开库派生）。"""
+    from vchat_core.frida_keys import run_key_capture
+    recovered = run_key_capture(DATA_DIR, DATA_DIR / "keys.json",
+                                duration=args.duration, assume_yes=args.yes)
+    if recovered:
+        print(f"\n✅ 已恢复 {len(recovered)} 个库的密钥，跑 `vchat decrypt` 完成解密。")
+    else:
+        print("\n未恢复新密钥（可能全部库密钥有效，或窗口内未登录/开库）。")
 
 
 def cmd_decrypt(args):
-    """仅用本机已有缓存密钥解密；不获取新密钥"""
+    """一键解密：扫内存 → 配 key → 解所有 db"""
     import platform
     from vchat_core.exitcodes import EX_UNAVAILABLE, EX_NOPERM, EX_SOFTWARE
     sys_name = platform.system()
@@ -2278,11 +2275,10 @@ def cmd_decrypt(args):
         import contextlib
         with refresh_lock(DATA_DIR) if use_snapshot else contextlib.nullcontext():
             output = begin(DATA_DIR, configured_root) if use_snapshot else None
-            summary = full_pipeline(scanner, DATA_DIR, cached_keys, output_root=output,
-                                    cached_only=True)
+            summary = full_pipeline(scanner, DATA_DIR, cached_keys, output_root=output)
             snapshot = publish(DATA_DIR, output, summary) if use_snapshot else None
     except PermissionError as e:
-        hint = "检查本人数据目录的读取权限；本版本不会通过提权获取密钥"
+        hint = "sudo vchat decrypt" if sys_name == "Darwin" else "以管理员身份运行 vchat decrypt"
         print(f"❌ {e}\n  → {hint}", file=sys.stderr); sys.exit(EX_NOPERM)
     except RuntimeError as e:
         print(f"❌ {e}", file=sys.stderr); sys.exit(EX_SOFTWARE)
@@ -2294,7 +2290,7 @@ def cmd_decrypt(args):
                   'successful_databases': summary['dbs_decrypted_ok'], 'failed_databases': summary['dbs_failed'],
                   'missing_keys': summary['missing_keys'], 'upstream_sync_complete': False}}, json_mode=True)
         return
-    print("\n缓存解密结束；覆盖情况如下（未覆盖不代表完整同步）")
+    print(f"\n✅ 解密完成")
     print(f"  数据目录: {summary['data_dir']}")
     print(f"  匹配 keys: {summary['dbs_matched']} / {summary['dbs_total']}")
     print(f"  解密成功: {summary['dbs_decrypted_ok']}")
@@ -2308,31 +2304,126 @@ def cmd_decrypt(args):
 
 
 def cmd_setup(args):
-    from vchat_core.safety import blocked
-    blocked()
+    """一键安装：检测环境 → codesign → 编译 native → 解密"""
+    import platform
+    from vchat_core.exitcodes import EX_UNAVAILABLE
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        print("▶ Windows · 直接跑 decrypt（无需 codesign / make）")
+        cmd_decrypt(args); return
+    if sys_name != "Darwin":
+        print(f"❌ setup 暂不支持 {sys_name}", file=sys.stderr); sys.exit(EX_UNAVAILABLE)
 
+    print("▶ 步骤 1/5 · 检查 WeChat.app")
+    wechat = Path("/Applications/WeChat.app")
+    if not wechat.exists():
+        print(f"❌ 没找到 {wechat}", file=sys.stderr); sys.exit(2)
+    print(f"  ✓ {wechat}")
 
+    print("\n▶ 步骤 2/5 · ad-hoc codesign")
+    if os.geteuid() != 0:
+        print("⚠ 这步需要 sudo。请用 sudo vchat setup"); sys.exit(3)
+    out = subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(wechat)],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        print(f"❌ codesign 失败:\n{out.stderr}", file=sys.stderr); sys.exit(4)
+    print(f"  ✓ codesign 完成")
 
+    print("\n▶ 步骤 3/5 · 编译 vchat_native/find_keys_macos")
+    native_dir = Path(__file__).resolve().parent / "vchat_native"
+    out = subprocess.run(["make", "-C", str(native_dir)], capture_output=True, text=True)
+    if out.returncode != 0:
+        print(f"❌ make 失败:\n{out.stderr}", file=sys.stderr); sys.exit(5)
+    print(f"  ✓ {native_dir / 'find_keys_macos'}")
 
-def cmd_image_key(args):
-    from vchat_core.safety import blocked
-    blocked()
+    print("\n▶ 步骤 4/5 · 检查 WeChat 是否运行")
+    pid_out = subprocess.run(["pgrep", "-f", "WeChat.app/Contents/MacOS/WeChat$"],
+                             capture_output=True, text=True)
+    if pid_out.returncode != 0:
+        print("❌ WeChat 没在跑"); sys.exit(6)
+    print(f"  ✓ WeChat pid = {pid_out.stdout.split()[0]}")
 
+    print("\n▶ 步骤 5/6 · 内存扫描 + 解密 db")
+    cmd_decrypt(args)
 
+    print("\n▶ 步骤 6/6 · 扫 image_aes_key（让 files-export / sns-images 也能用）")
+    _try_extract_image_key(native_dir)
 
 
 def _try_extract_image_key(native_dir):
-    from vchat_core.safety import blocked
-    blocked()
+    """跑 find_image_key_macos 扫 image_aes_key，写到 $DATA_DIR/config.json"""
+    import sqlite3, hashlib, json as _json
+    scanner = native_dir / "find_image_key_macos"
+    if not scanner.exists():
+        print(f"  ⚪ 跳过：{scanner} 未编译"); return
 
+    # 先找一个 V2 格式的真实 .dat 文件作 oracle
+    sample = _find_v2_dat_sample()
+    if not sample:
+        print("  ⚪ 跳过：没找到 V2 格式 .dat 文件作 oracle")
+        print("       （在微信里点开几张近期图片让缓存生成，再跑 vchat decrypt 重试）")
+        return
+    print(f"  ✓ 样本: {sample.name}")
 
+    pid_out = subprocess.run(["pgrep", "-f", "WeChat.app/Contents/MacOS/WeChat$"],
+                             capture_output=True, text=True)
+    if pid_out.returncode != 0:
+        print("  ⚪ 跳过：WeChat 未运行"); return
+    pid = pid_out.stdout.split()[0]
+
+    out = subprocess.run(
+        [str(scanner), "--pid", pid, "--sample", str(sample)],
+        capture_output=True, text=True, timeout=300
+    )
+    sys.stderr.write(out.stderr)
+    if out.returncode != 0:
+        print(f"  ⚠ image_aes_key 没扫到（returncode={out.returncode}）"); return
+
+    try:
+        result = _json.loads(out.stdout)
+    except Exception:
+        print(f"  ⚠ 输出不是 JSON: {out.stdout[:200]}"); return
+
+    # 合并写 config.json
+    cfg_path = DATA_DIR / "config.json"
+    cfg = {}
+    if cfg_path.exists():
+        try:
+            cfg = _json.loads(cfg_path.read_text())
+        except Exception:
+            cfg = {}
+    cfg.update(result)
+    # 记录 sample 作为以后增量验证
+    cfg["_image_key_sample"] = str(sample)
+    cfg["db_dir"] = str(sample.parent.parent.parent.parent.parent / "db_storage")  # 给 cmd_files 用
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(_json.dumps(cfg, indent=2, ensure_ascii=False))
+    print(f"  ✓ image_aes_key 写入 {cfg_path}")
+    print(f"  ✓ files --export / sns-images 现在可用")
 
 
 def _find_v2_dat_sample():
-    from vchat_core.safety import blocked
-    blocked()
-
-
+    """找一个 V2 格式 .dat 文件作 image key 扫描的 oracle。"""
+    candidates_root = Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+    if not candidates_root.exists():
+        return None
+    V2_MAGIC = b"\x07\x08V2\x08\x07"
+    # 找最新的 wxid_xxx/msg/attach/*/202*/Img/*.dat
+    for wxid_dir in candidates_root.iterdir():
+        if not wxid_dir.is_dir(): continue
+        attach = wxid_dir / "msg" / "attach"
+        if not attach.exists(): continue
+        # 找最近修改的几个 .dat 文件试
+        dats = sorted(attach.rglob("*.dat"), key=lambda p: -p.stat().st_mtime)[:30]
+        for f in dats:
+            try:
+                with open(f, "rb") as fp:
+                    head = fp.read(6)
+                if head == V2_MAGIC:
+                    return f
+            except Exception:
+                continue
+    return None
 
 
 def cmd_completion(args):
@@ -2355,7 +2446,7 @@ def cmd_completion(args):
         "miniprogram", "external-contacts",
         "revoked", "unread", "tags-ls", "tags-members",
         "group-info", "group-members", "msg-resource", "deleted-sessions",
-        "completion", "corpus", "shared-history",
+        "completion",
     ])
     cmd_list = " ".join(cmds)
     if args.shell == "bash":
@@ -2436,7 +2527,7 @@ def json_to_md(in_json, out_md):
         else:
             tag = _TYPE_TAG.get(local_type, f"[type={local_type}]")
             lines.append(prefix + (f"{tag} {content}" if content else tag))
-    write_private_text(Path(out_md),"\n\n".join(lines), encoding="utf-8")
+    Path(out_md).write_text("\n\n".join(lines), encoding="utf-8")
 
 
 def main():
@@ -2450,7 +2541,7 @@ def main():
 
     p = argparse.ArgumentParser(
         prog="vchat",
-        description="予之境 vchat — 微信本地数据查询、缓存解密、导出 CLI（个人学习用途）",
+        description="vchat — 微信本地数据查询、解密、导出 CLI（予之境维护 · 原作者 李祥瑞 · 个人学习用途）",
         epilog="详见 README.md · https://github.com/zlu761573-eng/yuzhijing-wechat-cli",
     )
     p.add_argument("--version", action="version", version=f"vchat {__version__}")
@@ -2516,22 +2607,14 @@ def main():
         sp.add_argument("-o", "--output")
         sp.set_defaults(func=_make_sns(act))
 
-    sp = sub.add_parser("images", help="按消息映射当前聊天图片及缩略图；不输出原始 XML")
-    sp.add_argument("target")
-    sp.add_argument("--sender", help="仅指定作者的精确本地标识")
-    sp.add_argument("--since")
-    sp.add_argument("--until")
-    sp.add_argument("--limit", type=int)
-    sp.add_argument("--export", action="store_true")
-    sp.add_argument("-o", "--output")
-    sp.set_defaults(func=cmd_images)
-
     sp = sub.add_parser("files", help="聊天附件 列/导出")
     sp.add_argument("target", help="联系人名/群名")
     sp.add_argument("-k", "--kind", choices=["all", "image", "video", "file"], default="all")
     sp.add_argument("--match", action="append", default=[],
                     help="仅匹配附件文件名的 MD5 前缀；可重复指定，作用于列表和导出")
     sp.add_argument("--export", action="store_true", help="解密并导出（不带就只列表）")
+    sp.add_argument("--recover-image-key", action="store_true",
+                    help="用所选聊天图片验证并恢复图片密钥；不重启、不改签、不提升权限")
     sp.add_argument("-o", "--output", help="export 输出目录")
     sp.add_argument("-n", type=int)
     sp.set_defaults(func=cmd_files)
@@ -2643,20 +2726,16 @@ def main():
     sp.set_defaults(func=cmd_avatar)
 
     # v2 新命令
-    sp = sub.add_parser("setup", help="已禁用：不修改微信签名")
+    sp = sub.add_parser("setup", help="一键安装（codesign + 编译 + 解密）")
     sp.set_defaults(func=cmd_setup)
 
-    sp = sub.add_parser("key", help="已禁用：不重启或注入微信")
+    sp = sub.add_parser("key", help="恢复新增库的解密密钥（微信 4.1.8x，重启微信捕获派生）")
     sp.add_argument("--duration", type=int, default=600, help="等待登录/开库的秒数（默认 600）")
     sp.add_argument("--yes", action="store_true", help="跳过重启微信的交互确认")
     sp.set_defaults(func=cmd_key)
 
-    sp = sub.add_parser("image-key", help="已禁用：不扫描微信进程")
-    sp.set_defaults(func=cmd_image_key)
-
     sp = sub.add_parser("decrypt", help="解密微信本地 db")
-    sp.add_argument("--cached-only", action="store_true", help="兼容参数；所有解密都强制只用已有密钥")
-    sp.add_argument('--snapshot-root', help='将本次解密结果隔离发布到快照根目录（默认 ~/.vchat/snapshots，可用 VCHAT_SNAPSHOT_ROOT 覆盖）')
+    sp.add_argument('--snapshot-root', help='将新副本隔离发布到固定 Agent Home 微信运行目录')
     sp.set_defaults(func=cmd_decrypt)
 
     sp = sub.add_parser("watch", help="实时监听新消息（tail -f 风格）")
@@ -2685,6 +2764,13 @@ def main():
     sp.add_argument("--local-id", type=int)
     sp.add_argument("-n", type=int)
     sp.set_defaults(func=cmd_msg_resource)
+
+    sp = sub.add_parser('shared-history', help='按群和入群通知查询本地共享历史附件')
+    sp.add_argument('group', help='精确群 ID 或可唯一解析的群名')
+    sp.add_argument('--local-id', type=int, required=True, help='包含共享历史链接的本地消息 ID')
+    sp.add_argument('--export', action='store_true', help='导出通过消息内长度和 MD5 校验的内容')
+    sp.add_argument('-o', '--output', help='验证后文件的导出目录，配合 --export')
+    sp.set_defaults(func=cmd_shared_history)
 
     sp = sub.add_parser("sns-ads", help="朋友圈广告记录")
     sp.add_argument("-n", type=int)
@@ -2750,13 +2836,6 @@ def main():
     sp.add_argument("-n", type=int)
     sp.set_defaults(func=lambda a: (setattr(a, "action", "members"), cmd_tags(a)))
 
-    sp = sub.add_parser('shared-history', help='核查指定群消息引用的本地共享历史附件')
-    sp.add_argument('group')
-    sp.add_argument('--local-id', type=int, required=True)
-    sp.add_argument('--export', action='store_true', help='导出已校验 XML 并过滤凭据；二进制只报告状态')
-    sp.add_argument('-o', '--output', default='./shared-history')
-    sp.set_defaults(func=cmd_shared_history)
-
     sp = sub.add_parser("group-info", help="群详情（群主/公告/成员数）")
     sp.add_argument("group")
     sp.set_defaults(func=cmd_group_info)
@@ -2776,39 +2855,31 @@ def main():
     sp = sub.add_parser('corpus', help='完整快照语料统计及可中断分页导出（原生 JSON）')
     cp = sp.add_subparsers(dest='action', required=True)
     stats_parser = cp.add_parser('stats', help='统计全部已发布消息分片的条数与时间跨度')
+    stats_parser.add_argument('--conversation', default=None, help='只统计精确联系人或群聊 ID；不读取其他会话消息表')
     stats_parser.add_argument('--since', default=None, help='含时区 ISO 时间，包含创建时间起点；省略表示无下界')
     stats_parser.add_argument('--until', default=None, help='含时区 ISO 时间，不包含创建时间终点；省略表示无上界')
-    stats_parser.add_argument('--conversation', default=None, help='精确联系人或群 ID；仅扫描该会话')
     stats_parser.set_defaults(func=cmd_corpus)
     export_parser = cp.add_parser('export', help='分页遍历全部消息表；页数不限制总语料')
+    export_parser.add_argument('--conversation', default=None, help='只导出精确联系人或群聊 ID；与游标绑定，不扫描其他会话消息表')
     export_parser.add_argument('--cursor', default=None, help='上一页 next_cursor；仅对同一快照有效')
     export_parser.add_argument('--limit', type=int, default=1000, help='单页最多条数（1—1000）')
     export_parser.add_argument('--stream', action='store_true', help='单进程 NDJSON 逐页导出，直到读完或主动停止')
     export_parser.add_argument('--pages', type=int, default=None, help='本次最多输出 N 个 NDJSON 页；可继续最后游标')
     export_parser.add_argument('--since', default=None, help='按消息创建时间包含此起点；与游标绑定，窗口外旧编辑需全量复核')
     export_parser.add_argument('--until', default=None, help='按消息创建时间不包含此终点；与游标绑定')
-    export_parser.add_argument('--conversation', default=None, help='精确联系人或群 ID；与游标绑定')
     export_parser.set_defaults(func=cmd_corpus)
 
     args = p.parse_args()
-    if args.cmd in {'setup', 'key', 'image-key'}:
-        from vchat_core.safety import MESSAGE
-        if args.json_out:
-            from vchat_core.output import emit
-            emit({'command': args.cmd, 'error': MESSAGE, 'code': 'cached-only'}, json_mode=True)
-        else:
-            print(MESSAGE, file=sys.stderr)
-        sys.exit(69)
-    if args.cmd == 'key' or (args.cmd == 'decrypt' and getattr(args, 'snapshot_root', None) is not None):
-        # Key recovery and explicit refresh do not read the old decrypted tree.
-        # They can repair unavailable data without falling back to stale data.
+    if args.cmd == 'decrypt' and getattr(args, 'snapshot_root', None) is not None:
+        # Refresh does not read the old decrypted tree. An explicit isolated
+        # refresh may repair an invalid old pointer without falling back to it.
         DECRYPTED = DATA_DIR / 'decrypted'
     else:
         DECRYPTED = get_decrypted_dir()
     if args.no_color:
         disable_color()
 
-    NATIVE_JSON = {"ls", "info", "doctor", "group-members", "history", "decrypt", "corpus", "images", "image-key", "shared-history"}
+    NATIVE_JSON = {"ls", "info", "doctor", "group-members", "history", "decrypt", "corpus", "shared-history"}
 
     def _run(args):
         if not getattr(args, "json_out", False) or args.cmd in NATIVE_JSON:
@@ -2821,7 +2892,7 @@ def main():
                 args.func(args)
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 1
-        json.dump({"command": args.cmd, "output_text": redact_text(buf.getvalue()),
+        json.dump({"command": args.cmd, "output_text": buf.getvalue(),
                    "exit_code": rc, "format": "text_wrapped",
                    "note": "this command does not yet emit native JSON."},
                   sys.stdout, ensure_ascii=False, indent=2)
@@ -2836,10 +2907,6 @@ def main():
         sys.exit(EX_TEMPFAIL)
     except BrokenPipeError:
         sys.exit(0)
-    except Exception as error:
-        print("命令失败: " + redact_text(str(error)), file=sys.stderr)
-        sys.exit(70)
-
 
 
 if __name__ == "__main__":

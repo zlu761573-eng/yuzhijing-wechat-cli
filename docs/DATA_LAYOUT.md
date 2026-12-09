@@ -1,7 +1,7 @@
 # vchat 期望的数据目录布局
 
-> 本版本查询已有兼容快照，也可使用本人已有的有效 keys.json 解密本地库；不获取新密钥。
-> 目录名相同不代表数据库表结构兼容，请以 doctor 和实际查询验证。
+> vchat 不做解密，只做查询。任何能输出 sqlite db 的解密工具产物都能喂进来，
+> 关键是把目录布局摆成下面这个样子。
 
 ## 数据根目录
 
@@ -47,14 +47,42 @@ vchat doctor
 
 会列出每个 db 是否到位，以及缺失的影响。
 
-## 已有产物的兼容性
+## 从各解密工具产物迁移
 
-本工具面向微信 4.x 的数据库结构。不能仅重命名旧版 MSG.db / MicroMsg.db 就视为兼容；迁移需要验证表和字段。不要为适配运行旧版密钥提取流程。
+### 从 `ylytdeng/wechat-decrypt`
 
-`keys.json` 使用数据库相对路径到 64 位十六进制密钥的映射；文件仅在本机保留，建议权限 0600。
+它的产物默认就长上面那个样子，**不用改**。直接：
 
-有有效缓存时：`vchat decrypt --cached-only --snapshot-root ~/.vchat/snapshots`。
-已绑定快照时，查询以已发布快照为准；无效快照不会退回到其他账号目录。
+```bash
+export VCHAT_DATA_DIR=~/Projects/wechat-decrypt
+```
+
+### 从 `PyWxDump`
+
+PyWxDump 默认导出格式不同（单一 `MSG.db` / `MicroMsg.db`），需要做一次目录映射：
+
+```bash
+mkdir -p ~/.vchat/data/decrypted/{contact,session,message,head_image,favorite,sns}
+
+# 联系人
+cp /your/pywxdump/output/MicroMsg.db  ~/.vchat/data/decrypted/contact/contact.db
+# 消息（PyWxDump 的 MSG.db 对应 message_0.db）
+cp /your/pywxdump/output/MSG.db       ~/.vchat/data/decrypted/message/message_0.db
+# 媒体
+cp /your/pywxdump/output/MediaMSG.db  ~/.vchat/data/decrypted/message/media_0.db
+# 头像
+cp /your/pywxdump/output/MicroMsg.db  ~/.vchat/data/decrypted/head_image/head_image.db
+
+# 跑 doctor 看缺什么
+vchat doctor
+```
+
+> ⚠️ 不同版本的 PyWxDump 表结构可能跟 vchat 期望的有差异（比如字段名）。
+> 如果 `vchat ls` 返回不正常，issue 我们一起补适配。
+
+### 从 `WeChatMsg / 留痕`
+
+类似 PyWxDump，先按上面的布局放，再跑 `vchat doctor` 看缺什么。
 
 ## 自定义路径
 

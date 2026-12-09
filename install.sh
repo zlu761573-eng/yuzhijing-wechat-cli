@@ -1,11 +1,11 @@
 #!/bin/bash
-# vchat 安装脚本（无需 sudo）
+# 予之境 vchat 安装脚本（完整版，无需 sudo；首次 setup 取密钥才需 sudo）
 #   1. 检查 Python 3.9+
-#   2. 在 ~/.local/share/vchat/venv 建独立虚拟环境，装 cryptography、zstandard
+#   2. 在 ~/.local/share/vchat/venv 建独立虚拟环境，装 cryptography、zstandard，尽量装 frida
 #      （Homebrew / 新版 Linux 的 Python 禁止直接 pip 装到系统，见 PEP 668）
-#   3. 在 ~/.local/bin/vchat 写入启动器，固定用这个虚拟环境运行
-#   4. ~/.local/bin 不在 PATH 时写入 shell 配置（可用 VCHAT_NO_PATH_EDIT=1 跳过）
-#   5. 检测数据目录、提示可选依赖并自检
+#   3. 在 ~/.local/bin/vchat 写启动器，固定用这个虚拟环境运行
+#   4. ~/.local/bin 不在 PATH 时写入 shell 配置（VCHAT_NO_PATH_EDIT=1 可跳过）
+#   5. macOS 上尝试编译原生扫描器；检测数据目录；自检
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,9 +19,7 @@ if [ ! -f "$VCHAT" ]; then
   exit 1
 fi
 
-# ───────────────────────────────────────────────────────────────
 # 1. Python 检查
-# ───────────────────────────────────────────────────────────────
 if ! command -v "$PYTHON" >/dev/null 2>&1; then
   echo "❌ 没找到 python3。macOS 运行 xcode-select --install 或安装 Python 3.9+ 后重试。"
   exit 1
@@ -32,9 +30,7 @@ if ! "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'
 fi
 echo "✅ Python: $("$PYTHON" --version 2>&1) ($(command -v "$PYTHON"))"
 
-# ───────────────────────────────────────────────────────────────
-# 2. 独立虚拟环境 + 必需依赖
-# ───────────────────────────────────────────────────────────────
+# 2. 独立虚拟环境 + 依赖
 if [ ! -x "$VENV_DIR/bin/python" ]; then
   mkdir -p "$(dirname "$VENV_DIR")"
   if ! "$PYTHON" -m venv "$VENV_DIR"; then
@@ -45,23 +41,27 @@ if [ ! -x "$VENV_DIR/bin/python" ]; then
 fi
 VPY="$VENV_DIR/bin/python"
 if [ -n "$VCHAT_SKIP_DEPS" ]; then
-  echo "⚠️  VCHAT_SKIP_DEPS 已设置，跳过依赖安装（仅供离线测试；decrypt 等功能需要依赖）"
+  echo "⚠️  VCHAT_SKIP_DEPS 已设置，跳过依赖安装（仅供离线测试）"
 else
-  echo "▶ 安装依赖 cryptography、zstandard 到 $VENV_DIR …"
+  echo "▶ 安装必需依赖 cryptography、zstandard 到 $VENV_DIR …"
   if ! "$VPY" -m pip install --disable-pip-version-check -q --upgrade cryptography zstandard; then
-    echo "❌ 依赖安装失败。检查网络或 pip 镜像（可设 PIP_INDEX_URL）后重新运行 bash install.sh。"
+    echo "❌ 依赖安装失败。检查网络或 pip 镜像（可设 PIP_INDEX_URL）后重跑 bash install.sh。"
     exit 1
   fi
   "$VPY" -c 'import cryptography, zstandard'
-  echo "✅ 依赖已就绪"
+  echo "✅ 必需依赖已就绪"
+  echo "▶ 尝试安装 frida（取密钥用；装不上只影响 setup/key，不影响只读查询）…"
+  if "$VPY" -m pip install --disable-pip-version-check -q frida 2>/dev/null; then
+    echo "✅ frida 已就绪"
+  else
+    echo "⚠️  frida 没装上。取密钥时再单独装: \"$VPY\" -m pip install frida"
+  fi
 fi
 
-# ───────────────────────────────────────────────────────────────
 # 3. 启动器
-# ───────────────────────────────────────────────────────────────
 mkdir -p "$BIN_DIR"
 chmod +x "$VCHAT"
-rm -f "$BIN_DIR/vchat"   # 旧版是软链，先移除再写启动器，避免写进仓库文件
+rm -f "$BIN_DIR/vchat"   # 旧版是软链，先移除再写启动器
 cat > "$BIN_DIR/vchat" <<EOF
 #!/bin/sh
 # 由 yuzhijing-wechat-cli/install.sh 生成；重新安装会覆盖
@@ -70,9 +70,7 @@ EOF
 chmod +x "$BIN_DIR/vchat"
 echo "✅ vchat 启动器: $BIN_DIR/vchat"
 
-# ───────────────────────────────────────────────────────────────
 # 4. PATH
-# ───────────────────────────────────────────────────────────────
 PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
 NEED_NEW_SHELL=0
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
@@ -93,46 +91,32 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   NEED_NEW_SHELL=1
 fi
 
-# ───────────────────────────────────────────────────────────────
-# 5. 数据目录检测
-#    优先级跟 vchat_core.get_data_dir() 一致：
-#      VCHAT_DATA_DIR > WECHAT_DECRYPT_PATH > ~/.vchat/data > ~/Projects/wechat-decrypt
-# ───────────────────────────────────────────────────────────────
-DATA_DIR=""
-for candidate in \
-  "$VCHAT_DATA_DIR" \
-  "$WECHAT_DECRYPT_PATH" \
-  "$HOME/.vchat/data" \
-  "$HOME/Projects/wechat-decrypt"; do
-  if [ -n "$candidate" ] && [ -d "$candidate/decrypted" ]; then
-    DATA_DIR="$candidate"
-    break
+# 5. macOS 原生扫描器（取密钥用）
+if [ "$(uname)" = Darwin ] && [ -f "$SCRIPT_DIR/vchat_native/Makefile" ]; then
+  echo ""
+  if command -v cc >/dev/null 2>&1 && make -C "$SCRIPT_DIR/vchat_native" >/dev/null 2>&1; then
+    echo "✅ 原生扫描器已编译（vchat_native）"
+  else
+    echo "⚠️  原生扫描器未编译（缺 Xcode 命令行工具？运行 xcode-select --install）。只读查询不受影响；取密钥前需补上。"
   fi
-done
+fi
 
+# 6. 数据目录检测
+DATA_DIR=""
+for candidate in "$VCHAT_DATA_DIR" "$WECHAT_DECRYPT_PATH" "$HOME/.vchat/data" "$HOME/Projects/wechat-decrypt"; do
+  if [ -n "$candidate" ] && [ -d "$candidate/decrypted" ]; then DATA_DIR="$candidate"; break; fi
+done
 echo ""
 if [ -n "$DATA_DIR" ]; then
   DB_COUNT=$(find "$DATA_DIR/decrypted" -name "*.db" 2>/dev/null | wc -l | tr -d ' ')
   echo "✅ 检测到数据目录: $DATA_DIR ($DB_COUNT 个 db)"
 else
-  echo "ℹ️  没找到已解密的微信数据（程序已装好，这一项不影响安装）。"
-  echo "    本版本只接受本人已有的解密数据或有效缓存密钥，不获取新密钥。"
-  echo "    已有数据可设置 VCHAT_DATA_DIR；目录说明见 docs/DATA_LAYOUT.md。"
-  echo "    无缓存密钥时无法首次解密，不要运行旧版 setup/key。"
+  echo "ℹ️  还没有已解密的微信数据（程序已装好，这一项不影响安装）。"
+  echo "    本机本人微信首次取密钥+解密：sudo vchat setup（会改微信签名、可能重启微信）。"
+  echo "    已有解密数据可设 VCHAT_DATA_DIR；目录说明见 docs/DATA_LAYOUT.md。"
 fi
 
-# ───────────────────────────────────────────────────────────────
-# 6. 可选依赖提示（只有 voice transcribe 需要）
-# ───────────────────────────────────────────────────────────────
-echo ""
-if ! "$VPY" -c "import whisper" 2>/dev/null; then
-  echo "ℹ️  可选: openai-whisper、silk-python（仅 vchat voice transcribe 需要）"
-  echo "      \"$VPY\" -m pip install openai-whisper silk-python"
-fi
-
-# ───────────────────────────────────────────────────────────────
 # 7. 自检
-# ───────────────────────────────────────────────────────────────
 echo ""
 echo "▶ 自检: $("$BIN_DIR/vchat" --version)"
 echo ""
@@ -143,15 +127,8 @@ if [ "$NEED_NEW_SHELL" = 1 ]; then
   echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
 fi
 echo ""
-echo "▶ 接着试试："
+echo "▶ 接着："
+echo "    sudo vchat setup        # 首次取密钥+解密（本机本人微信）"
 echo "    vchat doctor            # 检查数据完整性"
 echo "    vchat ls 20             # 最近 20 个会话（需已有数据）"
-echo "    vchat --help            # 看全部子命令"
-echo ""
-echo "▶ 已有有效缓存密钥：vchat decrypt --cached-only"
-echo "   缺少密钥时停止或报告未覆盖，不扫描、不重启、不修改微信。"
-echo ""
-echo "▶ 装 shell completion (可选)："
-echo "    bash: vchat completion bash > ~/.local/share/bash-completion/completions/vchat"
-echo "    zsh:  vchat completion zsh  > \"\${fpath[1]}/_vchat\""
-echo "    fish: vchat completion fish > ~/.config/fish/completions/vchat.fish"
+echo "    vchat --help            # 全部子命令"

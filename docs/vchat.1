@@ -1,7 +1,7 @@
 .\" vchat man page
 .\" 装：sudo cp docs/vchat.1 /usr/local/share/man/man1/
 .\" 看：man vchat
-.TH WXCHAT 1 "2026-11-30" "vchat 2.1.0+yuzhijing.cached" "User Commands"
+.TH WXCHAT 1 "2026-05-12" "vchat 2.0.0" "User Commands"
 
 .SH NAME
 vchat \- 微信本地数据查询、解密、导出 CLI
@@ -19,19 +19,25 @@ vchat \- 微信本地数据查询、解密、导出 CLI
 .SH DESCRIPTION
 vchat 是一个微信本地数据的命令行工具：
 .PP
-1. 使用本人已有缓存密钥解密本地数据库，或读取已有解密快照。
+1. 自带 SQLCipher v4 解密引擎，从 WeChat 进程内存提 key，
 .br
-2. 查询、分析、导出本地聊天数据；输出过滤凭据字段。
+\ \ 解密 ~17 个本地 db 到数据目录；
+.br
+2. 提供 60+ 个子命令查询/分析/导出聊天记录、联系人、群成员、
+.br
+\ \ 朋友圈、收藏、转账、表情包、企微会话等所有微信本地数据。
 
 .SH SETUP
-安装无需 sudo。已有密钥时运行：
+首次使用：
 .PP
 .RS
-vchat decrypt --cached-only --snapshot-root ~/.vchat/snapshots
+sudo vchat setup
 .RE
 .PP
-缺少密钥时停止或报告未覆盖。setup/key/image-key 已禁用；
-不重签名、不扫描进程、不注入、不自动重启微信。
+此命令自动 ad-hoc codesign WeChat.app、编译 native 内存扫描器、
+扫 WeChat 内存提 key、解密所有 db 到
+.IR $VCHAT_DATA_DIR/decrypted/
+（默认 ~/.vchat/data/decrypted/）。
 
 .SH OPTIONS
 .TP
@@ -67,7 +73,7 @@ vchat decrypt --cached-only --snapshot-root ~/.vchat/snapshots
 已解密的 sqlite 数据库目录
 .TP
 .I $VCHAT_DATA_DIR/keys.json
-SQLCipher key 缓存（只读复用；本版本不获取或改写密钥）
+SQLCipher key 缓存（下次 decrypt 复用，跳过内存扫描）
 .TP
 .I $VCHAT_DATA_DIR/decoded_voices/
 voice-transcribe 解码出的 wav 缓存
@@ -92,7 +98,7 @@ voice-transcribe 转写结果缓存
 软件内部错误
 .TP
 .B 77
-本机数据文件权限不足
+权限不够（如未 sudo）
 
 .SH EXAMPLES
 .TP
@@ -100,19 +106,19 @@ voice-transcribe 转写结果缓存
 .B vchat ls 20
 .TP
 拉某群所有历史落盘：
-.B vchat history "示例群" -n 10000 --asc > /tmp/log.txt
+.B vchat history "祥瑞群" -n 10000 --asc > /tmp/log.txt
 .TP
 搜全库关键词（FTS 快速版）：
 .B vchat search 知识库 --fast
 .TP
 看群详情：
-.B vchat group-info "示例群"
+.B vchat group-info "祥瑞群"
 .TP
 JSON 输出供 AI Agent 消费：
 .B vchat --json ls 50
 .TP
 导出某群成员 + 真实头像：
-.B vchat group-members "示例群" --avatars -o ./avatars/
+.B vchat group-members "祥瑞群" --avatars -o ./avatars/
 .TP
 转录单条语音：
 .B vchat voice-transcribe "灯下白群" --local-id 11239
@@ -123,4 +129,4 @@ JSON 输出供 AI Agent 消费：
 .UE
 
 .SH AUTHOR
-予之境 (luluz)
+原作者 李祥瑞 (Larkin0302)；予之境维护 (zlu761573-eng on GitHub)

@@ -184,16 +184,12 @@ def _read_regular(path, size):
 
 
 def _write_verified(output_dir, local_id, ref, plain, extension):
-    from .privacy import redact_text
-    if extension != '.xml':
-        raise ValueError('binary-shared-history-export-disabled')
-    plain = redact_text(plain.decode('utf-8')).encode('utf-8')
-    folder = Path(output_dir).expanduser().absolute()
+    folder = Path(output_dir).absolute()
     for node in (folder, *folder.parents):
         if node.is_symlink():
             raise ValueError("output-path-contains-symlink")
     folder.mkdir(parents=True, exist_ok=True)
-    name = f"shared-history-{local_id}-{ref['variant']}-{ref['md5']}.redacted{extension}"
+    name = f"shared-history-{local_id}-{ref['variant']}-{ref['md5']}{extension}"
     path = folder / name
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -326,12 +322,7 @@ def inspect_shared_history(username, local_id, account_root, output_dir=None, ca
                      "md5": ref["md5"], "bytes": len(plain), "expected_message_count": ref["count"], **shape}
             entry["message_count_verified"] = shape["parsed_message_count"] == ref["count"]
             if output_dir is not None:
-                if extension == '.xml':
-                    entry['exported_file'] = _write_verified(output_dir, local_id, ref, plain, extension)
-                    entry['export_redacted'] = True
-                    entry['export_hash_scope'] = 'md5-identifies-original-before-redaction'
-                else:
-                    entry['export_skipped'] = 'binary-payload-cannot-be-credential-filtered'
+                entry["exported_file"] = _write_verified(output_dir, local_id, ref, plain, extension)
             result["verified"].append(entry)
             seen.add(ref["md5"])
             found = True

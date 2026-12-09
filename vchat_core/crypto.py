@@ -108,7 +108,7 @@ def decrypt_page(page_data: bytes, page_num: int, enc_key: bytes, mac_key: bytes
         return plaintext + bytes(RESERVE_SIZE)
 
 
-def _decrypt_base_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
+def decrypt_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
                max_pages: Optional[int] = None) -> dict:
     """解密整个 db 文件，写到 output_path。
 
@@ -155,97 +155,6 @@ def _decrypt_base_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
         "salt_hex": salt.hex(),
         "verified": True,
     }
-
-
-def _capture_source(source: Path, copied: Path, attempts: int = 3):
-    """Capture DB and WAL together; retry only while copying the live pair."""
-    import os
-    import shutil
-    import time
-    from .snapshot import source_fingerprint
-
-    copied_wal = Path(str(copied) + '-wal')
-    for attempt in range(1, attempts + 1):
-        try:
-            before = source_fingerprint(source)
-            shutil.copyfile(source, copied)
-            os.chmod(copied, 0o600)
-            if before['wal'] is not None:
-                shutil.copyfile(str(source) + '-wal', copied_wal)
-                os.chmod(copied_wal, 0o600)
-            else:
-                copied_wal.unlink(missing_ok=True)
-            if (source_fingerprint(source) == before
-                    and copied.stat().st_size == before['db'][2]
-                    and (before['wal'] is None or copied_wal.stat().st_size == before['wal'][2])):
-                return before, attempt
-        except FileNotFoundError:
-            pass
-        if attempt < attempts:
-            time.sleep(0.05)
-    raise RuntimeError('source changed while copying DB/WAL after three attempts')
-
-
-def decrypt_db(encrypted_path: Path, output_path: Path, raw_key_hex: str,
-               max_pages: Optional[int] = None) -> dict:
-    """Read a stable DB/WAL copy; publish only an integrity-checked product.
-
-    SQLCipher sees only a private copy, never the live source. Credentials go
-    through stdin, not argv, logs, files or exception messages.
-    """
-    import os
-    import shutil
-    import sqlite3
-    import subprocess
-    import tempfile
-    key = bytes.fromhex(raw_key_hex.replace(' ', ''))
-    if len(key) != 32:
-        raise ValueError('invalid raw key length')
-    source, output = Path(encrypted_path), Path(output_path)
-    if max_pages is not None:
-        raise ValueError('partial database export is not a valid snapshot')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.vchat-decrypt-', dir=output.parent) as tmp:
-        tmp = Path(tmp)
-        copied, plain = tmp/'source.db', tmp/'plain.db'
-        before, capture_attempts = _capture_source(source, copied)
-        has_wal = before['wal'] is not None and before['wal'][2] > 0
-        if has_wal:
-            binary = shutil.which('sqlcipher')
-            if not binary and Path('/opt/homebrew/bin/sqlcipher').is_file():
-                binary = '/opt/homebrew/bin/sqlcipher'
-            if not binary:
-                raise RuntimeError('WAL requires local SQLCipher; no stale DB-only fallback')
-            # Both database names are fixed inside a mode-0700 temporary folder.
-            sql = ('.bail on\nPRAGMA key = "x\''+key.hex()+'\'";\n'
-                   'PRAGMA cipher_compatibility=4;\n'
-                   "ATTACH DATABASE 'plain.db' AS plain KEY '';\n"
-                   "SELECT sqlcipher_export('plain');\nDETACH DATABASE plain;\n")
-            try:
-                proc = subprocess.run([binary, '-batch', 'source.db'], cwd=tmp,
-                                      input=sql, text=True, capture_output=True, timeout=300)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError('SQLCipher export timed out') from None
-            if proc.returncode or not plain.is_file():
-                raise RuntimeError('SQLCipher DB/WAL export failed; no product published')
-            method = 'sqlcipher-db-wal'
-        else:
-            _decrypt_base_db(copied, plain, key.hex())
-            method = 'authenticated-base-db'
-        os.chmod(plain, 0o600)
-        with sqlite3.connect(plain.as_uri()+'?mode=ro', uri=True) as conn:
-            checks = conn.execute('PRAGMA integrity_check').fetchall()
-        if checks != [('ok',)]:
-            raise RuntimeError('decrypted database integrity check failed')
-        size = plain.stat().st_size
-        if output.is_symlink():
-            raise RuntimeError('output cannot be a symlink')
-        os.replace(plain, output)
-    from .snapshot import fingerprint
-    return {'pages': size // PAGE_SIZE, 'verified': True,
-            'wal_included': has_wal, 'method': method,
-            'capture_attempts': capture_attempts,
-            'stable_capture': {'version': 1, 'source': before, 'output': fingerprint(output)}}
 
 
 def quick_verify_key(encrypted_path: Path, raw_key_hex: str) -> bool:

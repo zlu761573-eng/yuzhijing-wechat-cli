@@ -13,7 +13,7 @@ import hashlib
 import re
 import sqlite3
 from datetime import datetime
-from typing import Optional
+from typing import Iterator, Optional
 
 from . import cache as _cache
 from . import contacts as _contacts
@@ -50,9 +50,14 @@ def find_message_table(username: str) -> Optional[tuple[str, str]]:
 
     返回 (db_rel_path, table_name)，找不到返回 None。
     """
+    return next(_iter_message_tables(username), None)
+
+
+def _iter_message_tables(username: str) -> Iterator[tuple[str, str]]:
+    """逐个返回该联系人在各消息分片中的表，不读取其他会话正文。"""
     table = _msg_table_name(username)
     if not _is_safe_table_name(table):
-        return None
+        return
     for db_rel in _list_message_dbs():
         try:
             conn = _cache.get(db_rel)
@@ -63,8 +68,7 @@ def find_message_table(username: str) -> Optional[tuple[str, str]]:
             (table,),
         ).fetchone()
         if exists:
-            return db_rel, table
-    return None
+            yield db_rel, table
 
 
 # ---- 公开 API ----
@@ -165,40 +169,132 @@ def _build_sender_map(db_rel: str) -> dict[int, str]:
     return {r["rowid"]: r["user_name"] for r in rows}
 
 
-def _format_chat_history(ctx, limit: int, offset: int, start_time: str,
-                         end_time: str, oldest_first: bool) -> str:
-    # Use the same cross-shard query as JSON, then apply the global offset.
-    rows = get_chat_history_dict(ctx["username"], limit=limit + offset,
-                                 start_time=start_time, end_time=end_time,
-                                 oldest_first=oldest_first)[offset:offset + limit]
+def _chat_history_rows(username: str, limit: int, offset: int,
+                       start_time: str, end_time: str,
+                       oldest_first: bool) -> Optional[list[tuple[str, sqlite3.Row]]]:
+    """合并同一会话的所有分片，再统一排序、分页；None 表示无消息表。"""
+    where = ["1=1"]
+    params: list = []
+    start_ts = _parse_ts(start_time)
+    end_ts = _parse_ts(end_time)
+    if start_ts:
+        where.append("create_time >= ?")
+        params.append(start_ts)
+    if end_ts:
+        where.append("create_time <= ?")
+        params.append(end_ts)
+
+    order = "ASC" if oldest_first else "DESC"
+    offset = max(0, offset)
+    shard_limit = limit + offset if limit >= 0 else -1
+    found_table = False
+    rows = []
+    for db_rel, table in _iter_message_tables(username):
+        found_table = True
+        conn = _cache.get(db_rel)
+        selected = conn.execute(
+            f"SELECT local_id, create_time, local_type, real_sender_id, "
+            f"message_content FROM [{table}] "
+            f"WHERE {' AND '.join(where)} "
+            f"ORDER BY create_time {order}, local_id {order} LIMIT ?",
+            params + [shard_limit],
+        ).fetchall()
+        rows.extend((db_rel, row) for row in selected)
+    if not found_table:
+        return None
+    rows.sort(key=lambda item: (item[1]["create_time"] or 0, item[0],
+                                item[1]["local_id"] or 0),
+              reverse=not oldest_first)
+    return rows[offset:offset + limit] if limit >= 0 else rows[offset:]
+
+
+def _format_chat_history(ctx: dict, limit: int, offset: int,
+                         start_time: str, end_time: str,
+                         oldest_first: bool) -> str:
+    rows = _chat_history_rows(ctx["username"], limit, offset,
+                              start_time, end_time, oldest_first)
+    if rows is None:
+        return f"❌ 没找到 {ctx['display_name']} 的消息表（可能没聊过）"
     if not rows:
         return f"（{ctx['display_name']} 范围内无消息）"
-    out = [f"{ctx['display_name']} 的消息记录（返回 {len(rows)} 条，offset={offset}, limit={limit}） "
-           + ('[群聊]' if ctx['is_chatroom'] else '[私聊]')]
+    names = _contacts.get_contact_names()
+    sender_maps = {db_rel: _build_sender_map(db_rel)
+                   for db_rel in {shard for shard, _ in rows}}
+    self_wxid = _contacts.get_self_username()
+
+    out = [
+        f"{ctx['display_name']} 的消息记录"
+        f"（返回 {len(rows)} 条，offset={offset}, limit={limit}）"
+        f" {'[群聊]' if ctx['is_chatroom'] else '[私聊]'}"
+    ]
     if start_time or end_time:
         out.append(f"时间范围: {start_time or '不限'} ~ {end_time or '不限'}")
     out.append("")
-    import xml.etree.ElementTree as ET
-    labels = {3: '[图片]', 34: '[语音]', 43: '[视频]', 47: '[表情]', 62: '[视频]'}
-    for row in rows:
-        when = datetime.fromtimestamp(row['create_time']).strftime('%Y-%m-%d %H:%M')
-        kind = int(row['local_type']) & 0xffffffff
-        content = row.get('content') or ''
-        if kind in labels:
-            content = labels[kind]
-        elif content.lstrip().startswith('<'):
-            # Render message summaries, never raw attachment XML credentials.
-            try:
-                root = ET.fromstring(content)
-                if kind == 42:
-                    content = '[名片] ' + root.get('nickname', '')
-                else:
-                    title = root.findtext('.//appmsg/title') or root.findtext('.//title')
-                    content = title or '[非文字消息]'
-            except ET.ParseError:
-                content = '[非文字消息]'
-        out.append(f"[{when}] {row['sender_name']}: {content[:200]}")
-    return '\n'.join(out)
+
+    from . import content as _content_module
+
+    for db_rel, r in rows:
+        sender_map = sender_maps[db_rel]
+        ts = r["create_time"]
+        when = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "—"
+        local_type = r["local_type"]
+        raw = r["message_content"] or ""
+        # 走 decompress_content：bytes 会尝试 utf-8 → zstd
+        content = _content_module.decompress_content(raw)
+
+        # 群消息：发送者从 Name2Id 表查
+        if ctx["is_chatroom"]:
+            sender_id = r["real_sender_id"]
+            wxid = sender_map.get(sender_id, "")
+            if wxid == self_wxid:
+                sender = "me"
+            elif wxid:
+                sender = names.get(wxid, wxid)
+            else:
+                sender = "[系统]"
+        else:
+            sender_id = r["real_sender_id"]
+            wxid = sender_map.get(sender_id, "")
+            if wxid == self_wxid or wxid == "":
+                sender = "me"
+            else:
+                sender = names.get(wxid, ctx["display_name"])
+
+        # local_type 标签
+        if local_type == 1:
+            label = ""
+        elif local_type == 3:
+            label = "[图片]"
+            content = "[图片]"
+        elif local_type == 34:
+            label = "[语音]"
+            content = "[语音]"
+        elif local_type == 43:
+            label = "[视频]"
+            content = "[视频]"
+        elif local_type == 47:
+            label = "[表情]"
+            content = "[表情]"
+        elif local_type == 49:
+            label = "[链接/文件]"
+        elif local_type >= 10000:
+            label = "[系统]"
+            # 系统消息内容通常是 XML/二进制混合，正文展开容易刷屏
+            # 抽个 <title> 当摘要，否则不显示
+            tm = re.search(r"<title>([^<]+)</title>", content) if isinstance(content, str) else None
+            content = f" {tm.group(1).strip()}" if tm else ""
+        else:
+            label = f"[type={local_type}]"
+
+        # 群消息内容里前缀 "wxid_xxx:\n" 需要剥掉
+        if ctx["is_chatroom"] and content.startswith("wxid_"):
+            m = re.match(r"^(wxid_[^:]+):\n?(.*)", content, re.DOTALL)
+            if m:
+                content = m.group(2).strip()
+
+        out.append(f"[{when}] {sender}: {label}{content[:200]}")
+
+    return "\n".join(out)
 
 
 def search_messages(keyword: str, chat_name: str = "",
@@ -298,47 +394,28 @@ def search_messages(keyword: str, chat_name: str = "",
     return "\n".join(out)
 
 
-def _get_chat_history_single(chat_name: str, limit: int = 50,
+def get_chat_history_dict(chat_name: str, limit: int = 50,
                           start_time: str = "",
                           end_time: str = "",
-                          oldest_first: bool = False, location=None) -> list[dict]:
+                          oldest_first: bool = False) -> list[dict]:
     """结构化版本：用于 export 等场景。返回 list[dict]。"""
     from .content import decompress_content
 
     ctx = _contacts.resolve_chat_context(chat_name)
     if not ctx:
         return []
-    location = location or find_message_table(ctx["username"])
-    if not location:
+    rows = _chat_history_rows(ctx["username"], limit, 0,
+                              start_time, end_time, oldest_first)
+    if not rows:
         return []
-    db_rel, table = location
-    conn = _cache.get(db_rel)
-    sender_map = _build_sender_map(db_rel)
+    sender_maps = {db_rel: _build_sender_map(db_rel)
+                   for db_rel in {shard for shard, _ in rows}}
     self_wxid = _contacts.get_self_username()
     names = _contacts.get_contact_names()
 
-    where = ["1=1"]
-    params: list = []
-    start_ts = _parse_ts(start_time)
-    end_ts = _parse_ts(end_time)
-    if start_ts:
-        where.append("create_time >= ?")
-        params.append(start_ts)
-    if end_ts:
-        where.append("create_time <= ?")
-        params.append(end_ts)
-
-    order = "ASC" if oldest_first else "DESC"
-    rows = conn.execute(
-        f"SELECT local_id, create_time, local_type, real_sender_id, "
-        f"message_content FROM [{table}] "
-        f"WHERE {' AND '.join(where)} "
-        f"ORDER BY create_time {order} LIMIT ?",
-        params + [limit],
-    ).fetchall()
-
     result = []
-    for r in rows:
+    for db_rel, r in rows:
+        sender_map = sender_maps[db_rel]
         sid = r["real_sender_id"]
         wxid = sender_map.get(sid, "")
         if wxid == self_wxid:
@@ -354,7 +431,6 @@ def _get_chat_history_single(chat_name: str, limit: int = 50,
         raw = decompress_content(raw)
         result.append({
             "local_id": r["local_id"],
-            "source_db": db_rel,
             "create_time": r["create_time"],
             "local_type": r["local_type"],
             "sender_wxid": sender_wxid,
@@ -362,32 +438,3 @@ def _get_chat_history_single(chat_name: str, limit: int = 50,
             "content": raw,
         })
     return result
-
-
-def get_chat_history_dict(chat_name: str, limit: int = 50,
-                          start_time: str = "", end_time: str = "",
-                          oldest_first: bool = False) -> list[dict]:
-    """Merge every message shard for this chat before applying the global limit."""
-    ctx = _contacts.resolve_chat_context(chat_name)
-    if not ctx:
-        return []
-    table = _msg_table_name(ctx['username'])
-    items = []
-    for relative in _list_message_dbs():
-        conn = _cache.get(relative)
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
-            continue
-        items.extend(_get_chat_history_single(chat_name, limit, start_time, end_time,
-                                             oldest_first, location=(relative, table)))
-    items.sort(key=lambda item:(item['create_time'], item['source_db'], item['local_id']),
-               reverse=not oldest_first)
-    return items[:limit]
-
-
-# All public message-query results leave this module with credentials removed.
-from .privacy import public_result
-get_recent_sessions_dict = public_result(get_recent_sessions_dict)
-get_recent_sessions = public_result(get_recent_sessions)
-get_chat_history = public_result(get_chat_history)
-get_chat_history_dict = public_result(get_chat_history_dict)
-search_messages = public_result(search_messages)

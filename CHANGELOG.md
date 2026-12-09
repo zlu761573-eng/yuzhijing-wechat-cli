@@ -1,35 +1,15 @@
 # 变更记录
 
-## 2.1.0+yuzhijing.cached · 安装修复 — 2026-12-09
+## 2.1.0 · 完整版（对齐上游）— 2026-12-09
 
-- 修复按 README 安装总是失败：旧说明要求 `python3 -m pip install` 到系统 Python，Homebrew／新版 Linux Python 按 PEP 668 拒绝（`externally-managed-environment`）；`install.sh` 改为在 `~/.local/share/vchat/venv` 建虚拟环境并装 `cryptography`、`zstandard`。
-- `~/.local/bin/vchat` 从软链改为固定使用该虚拟环境的启动器；`~/.local/bin` 不在 PATH 时写入 shell 配置（`VCHAT_NO_PATH_EDIT=1` 跳过），README 验证步骤改用完整路径，避免当前终端 `command not found`。
-- 修复 macOS 自带 bash 3.2 下 `$RC）` 被当作变量名一部分导致输出乱码。
-- 增加 Python 3.9+ 检查、依赖安装失败提示、常见问题表、更新与卸载说明。版本号与功能不变。
+- 按 luluz 明确授权，把本仓库代码对齐到**上游祥瑞最新公开版**（`xiangruiai/xiangruiai-toolkit` 的 `cli/vchat`，适配微信 4.1.8x），恢复完整的取密钥能力：`setup`、`key`、`image-key`，macOS/Windows 内存扫描与 Frida 注入。此前 10-31 起的"仅缓存密钥只读版"删减全部回退。
+- 读取能力完整：聊天/联系人/群/朋友圈/公众号/视频号/语音/图片/导出/语料，60+ 子命令。
+- 品牌改为予之境维护，命令行与文档 URL 指向本仓库；**保留原作者李祥瑞 (Larkin0302) 的 MIT 署名**（LICENSE 同时署予之境）。上游个人示例数据与品牌标识不随入。
+- 安装修复并入：`install.sh` 在 `~/.local/share/vchat/venv` 建虚拟环境装依赖（含尽量安装 frida）、写 `~/.local/bin/vchat` 启动器、自动配 PATH、macOS 尝试编译原生扫描器；修掉旧版 `pip install` 到系统 Python 触发 PEP 668 失败、以及 `vchat` 不在 PATH 的问题。README 重写为完整版的真实说明与安全须知。
+- 安全须知：`setup`/`key` 会扫描微信进程、Frida 注入、codesign 重签名并可能重启微信；仅限在本人电脑、对本人微信使用。
 
-## 2.1.0+yuzhijing.cached — 2026-11-30
+> 注：取密钥、注入、原生编译需各自环境（frida、Xcode 命令行工具、codesign/SIP、对应微信版本），本次未在任何机器上实际执行取密钥；首次取密钥由使用者在自己机器上自行验证。
 
-基线：予之境 `7ab88531c1dd5c07dff6704a12a17452905be367`。对比上游公开同步提交 `08bfad2ee3645b28e11412ce5daa830c3ec2947b`（2026-11-11，vchat 树 `db6cfa0c3c7ff7efdb048a9922661afabe94feeb`）。
+## 历史（缓存密钥只读版，已回退）
 
-- 移植 `corpus stats/export --conversation`：只扫描指定精确会话 ID 的消息表；时间窗、会话及快照共同绑定续传游标；恢复时丢失或更换会话参数提前报错。
-- 移植 `shared-history`：按单条群消息查本地共享历史附件，核对账号来源、长度和 MD5，不联网补取；XML 导出过滤凭据，二进制不导出。
-- DB/WAL 一致性拷贝最多重试三次；解密及发布绑定各库各自已校验副本，不再要求所有实时源库在整个解密过程中保持静止。保留本版 SQLCipher WAL 重放与完整性检查，缺 SQLCipher 时继续明确拒绝有 WAL 的库。
-- 纳入空库、全零首页及读取中截断的显式失败；保留非首页未分配全零页兼容。
-- 附件访问增加快照与账号来源校验，配置缺少 db_dir 时可定位当前来源。
-- 保留本版多分片 history、已有图片密钥兼容及凭据过滤；不回退到上游未过滤的原始消息导出。
-- 不纳入上游重签名、Frida、进程扫描、图片密钥恢复和固定个人磁盘路径／卷标识。`setup/key/image-key` 继续拒绝。
-- CLI 帮助及安装分享指令统一指向予之境仓库；补齐公开更新历史、升级检查和首次安装边界。
-
-验证：29 项合成数据测试（原有安全检查 14 项、上游会话过滤 8 项、适配回归 7 项）；未验证真实 Windows 安装或全部微信版本，也未对本机微信应用做签名／进程变更。
-
-
-## 2.0.1+yuzhijing.cached — 2026-10-31
-
-- 对齐核查上游工具集 2026-10-21 提交 `4d7e873df5cdc835905d60bda7dc5b2223cb61f0`。该提交与 2026-09-20 的 `cli/vchat` 树均为 `1822100eb5a46b754f0f17929cc0c015d8b85f41`，没有新增上游 vchat 代码。予之境不冒充上游新版本。
-- 移除 setup 重签名、Frida 重启／注入、Windows 内存扫描和原生扫描器；保留旧命令的明确拒绝提示。
-- decrypt 始终只读既有 keys.json，即使底层调用传入 `cached_only=False` 也不能开启扫描。缺少密钥不自动恢复、不清空旧缓存。
-- 终端、JSON、分页流和文本文件导出过滤凭据；不再导出无法解码的二进制原文；文件导出以 0600 原子写入。
-- 保留既有快照／语料能力，纳入本机已修正的跨分片 history、数据库与 WAL 稳定副本解密、图片缓存读取。图片仅用既有配置。
-- 更新 README、安装提示、man page 和数据布局文档，不再引导客户执行高风险初始化。
-
-兼容性变化：首次获取密钥不再受支持；依赖未经脱敏 raw XML 或 raw_content_base64 的消费者需适配；部分 URL 查询参数被移除；缺少本机 SQLCipher 时不解密有 WAL 的库，不使用陈旧数据库回退。代码升级不自动修复旧版曾修改过的微信应用。
+更早的 `2.0.1+yuzhijing.cached` / `2.1.0+yuzhijing.cached` 曾移除取密钥、改为只用已有缓存密钥并做输出过滤。该方向已按 luluz 要求回退为上文的完整版。相关提交仍在 git 历史中。

@@ -16,7 +16,6 @@ from unittest.mock import patch
 CLI_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLI_ROOT))
 from vchat_core import corpus
-from vchat_core.privacy import redact
 
 ROOM = '10000000001@chatroom'
 OTHER = 'synthetic-other@chatroom'
@@ -189,7 +188,7 @@ class CorpusCliContractTests(unittest.TestCase):
                 break
             block.append(node)
         parser = argparse.ArgumentParser()
-        namespace = {'sub': parser.add_subparsers(dest='cmd', required=True), 'DATA_DIR': Path('/synthetic-unused'), 'json': json, 'sys': sys, 'redact': redact}
+        namespace = {'sub': parser.add_subparsers(dest='cmd', required=True), 'DATA_DIR': Path('/synthetic-unused'), 'json': json, 'sys': sys}
         exec(compile(ast.Module(body=[function, *block], type_ignores=[]), '<isolated-corpus-cli>', 'exec'), namespace)
         cases = [(['stats'], 'stats'), (['export'], 'export'), (['export', '--stream'], 'iter_export'), (['export', '--pages', '1'], 'iter_export')]
         for argv, operation in cases:

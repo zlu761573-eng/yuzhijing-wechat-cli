@@ -1,30 +1,80 @@
-"""Decrypt local database copies with existing cached keys only. Never reads process memory."""
+"""vchat_core.decrypt_pipeline · 跨平台一键解密编排
+
+macOS:   调 vchat_native/find_keys_macos（C 程序）扫内存
+Windows: 调 vchat_core.find_keys_windows（纯 Python ctypes）扫内存
+Linux:   暂不支持（无微信桌面版）
+
+流程：
+  1. 扫内存得到 {db_rel: key_hex}
+  2. 用 crypto.quick_verify_key 二次校验
+  3. 用 crypto.decrypt_db 解所有 db，落到 $VCHAT_DATA_DIR/decrypted/
+  4. keys.json 缓存到 $VCHAT_DATA_DIR/keys.json
+"""
 
 import json
 import os
 import platform
+import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import crypto
-from .privacy import redact_text
 
 
 WX_CONTAINER_MACOS = Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
 
 
-def find_wechat_main_pid():
-    from .safety import blocked
-    blocked()
+def find_wechat_main_pid() -> Optional[int]:
+    """找微信主进程 pid（跨平台）。"""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        try:
+            out = subprocess.run(
+                ["pgrep", "-f", "WeChat.app/Contents/MacOS/WeChat$"],
+                capture_output=True, text=True, timeout=5
+            )
+            if out.returncode == 0:
+                pids = [int(p) for p in out.stdout.split() if p.strip()]
+                return pids[0] if pids else None
+        except Exception:
+            pass
+        return None
+    if sys_name == "Windows":
+        from . import find_keys_windows
+        return find_keys_windows.find_wechat_pid()
+    return None
 
 
+def find_wechat_pids() -> List[int]:
+    """找需要扫描的微信进程。
 
-def find_wechat_pids():
-    from .safety import blocked
-    blocked()
-
+    常规消息库的 key 在 WeChat 主进程中；较新的附属库（如 weclaw.db）
+    由 WeChatAppEx 打开，key 只会出现在对应子进程内存中。
+    """
+    if platform.system() != "Darwin":
+        pid = find_wechat_main_pid()
+        return [pid] if pid else []
+    patterns = [
+        r"/Applications/WeChat.app/Contents/MacOS/WeChat$",
+        r"/Applications/WeChat.app/Contents/MacOS/WeChatAppEx\.app/Contents/MacOS/WeChatAppEx( |$)",
+    ]
+    pids: List[int] = []
+    for pattern in patterns:
+        try:
+            out = subprocess.run(["pgrep", "-f", pattern], capture_output=True,
+                                 text=True, timeout=5)
+            if out.returncode == 0:
+                for raw in out.stdout.split():
+                    pid = int(raw)
+                    if pid not in pids:
+                        pids.append(pid)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            continue
+    return pids
 
 
 def find_db_storage() -> Optional[Path]:
@@ -55,10 +105,24 @@ def enumerate_dbs(db_storage: Path) -> List[Path]:
     return sorted([p for p in db_storage.rglob("*.db")])
 
 
-def run_key_scanner(scanner_binary, pid):
-    from .safety import blocked
-    blocked()
-
+def run_key_scanner(scanner_binary: Path, pid: int) -> Dict[str, str]:
+    """跑 find_keys_macos（macOS 专用），返回 {db_rel_path: key_hex}。"""
+    if not scanner_binary.exists():
+        raise RuntimeError(f"扫描器未编译: {scanner_binary}\n→ 跑 `make -C vchat_native`")
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise PermissionError("内存扫描需要 root（sudo）")
+    out = subprocess.run(
+        [str(scanner_binary), "--pid", str(pid)],
+        capture_output=True, text=True, timeout=180
+    )
+    sys.stderr.write(out.stderr)
+    if out.returncode > 4:
+        raise RuntimeError(f"扫描器退出 {out.returncode}")
+    # 部分匹配（returncode=1）也接受，0 全匹配
+    try:
+        return json.loads(out.stdout) if out.stdout.strip() else {}
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"扫描器输出不是 JSON: {e}\n输出 head: {out.stdout[:200]}")
 
 
 def match_keys_to_dbs(candidates: List[str], dbs: List[Path],
@@ -109,7 +173,70 @@ def match_keys_to_dbs(candidates: List[str], dbs: List[Path],
     return found
 
 
-def decrypt_all(db_storage: Path, key_map: Dict[str, str], out_root: Path) -> Dict[str, dict]:
+class _UnstableSource(RuntimeError):
+    pass
+
+
+def _capture_encrypted_db(source: Path, target: Path):
+    """Copy one stable encrypted DB, without keeping a live source open to decrypt."""
+    from .snapshot import fingerprint
+    before = fingerprint(source)
+    fd = os.open(source, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        opened = os.fstat(fd)
+        signature = [opened.st_dev, opened.st_ino, opened.st_size,
+                     opened.st_mtime_ns, opened.st_ctime_ns]
+        if signature != before:
+            raise _UnstableSource('source changed before capture')
+        with os.fdopen(fd, 'rb', closefd=False) as inp, target.open('xb') as out:
+            remaining = before[2]
+            while remaining:
+                chunk = inp.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise _UnstableSource('source truncated during capture')
+                out.write(chunk)
+                remaining -= len(chunk)
+        after = os.fstat(fd)
+        signature = [after.st_dev, after.st_ino, after.st_size,
+                     after.st_mtime_ns, after.st_ctime_ns]
+        if signature != before or fingerprint(source) != before:
+            raise _UnstableSource('source changed during capture')
+    finally:
+        os.close(fd)
+    if target.stat().st_size != before[2]:
+        raise _UnstableSource('capture size mismatch')
+    return before
+
+
+def _decrypt_stable_db(source: Path, target: Path, key_hex: str,
+                       scratch_root: Path, attempts: int = 3) -> dict:
+    """Retry only the short capture window; authenticate all captured pages."""
+    from .snapshot import fingerprint
+    for attempt in range(1, attempts + 1):
+        try:
+            with tempfile.TemporaryDirectory(prefix='.vchat-capture-', dir=scratch_root) as temp:
+                captured = Path(temp) / 'source.db'
+                original = _capture_encrypted_db(source, captured)
+                info = crypto.decrypt_db(captured, target, key_hex)
+                produced = fingerprint(target)
+                if info.get('verified') is not True or produced[2] != original[2]:
+                    raise ValueError('decrypted output was not fully verified')
+                return {'ok': True, **info, 'capture_attempts': attempt,
+                        'stable_capture': {'version': 1, 'source': original, 'output': produced}}
+        except Exception as error:
+            if target.exists():
+                # Only remove our exclusive generation's regular output.
+                fingerprint(target)
+                target.unlink()
+            reason = 'source-unstable' if isinstance(error, _UnstableSource) else 'decryption-failed'
+            if attempt == attempts:
+                return {'ok': False, 'reason': reason, 'err': str(error), 'capture_attempts': attempt}
+            time.sleep(0.05 * attempt)
+    raise RuntimeError('invalid capture attempt limit')
+
+
+def decrypt_all(db_storage: Path, key_map: Dict[str, str], out_root: Path,
+                stable_capture: bool = False) -> Dict[str, dict]:
     """按 key 解所有 db，输出到 out_root/<rel>。"""
     results = {}
     out_root.mkdir(parents=True, exist_ok=True)
@@ -117,19 +244,27 @@ def decrypt_all(db_storage: Path, key_map: Dict[str, str], out_root: Path) -> Di
         enc_path = Path(enc_path_str)
         rel = enc_path.relative_to(db_storage)
         out_path = out_root / rel
+        if stable_capture:
+            results[str(rel)] = _decrypt_stable_db(enc_path, out_path, key_hex, out_root.parent)
+            continue
         try:
             info = crypto.decrypt_db(enc_path, out_path, key_hex)
             results[str(rel)] = {"ok": True, **info}
         except Exception as e:
-            results[str(rel)] = {"ok": False, "err": redact_text(str(e)), "error_type": type(e).__name__}
+            results[str(rel)] = {"ok": False, "err": str(e)}
     return results
 
 
 def full_pipeline(scanner: Path, data_dir: Path,
                   cached_keys: Optional[Path] = None,
-                  output_root: Optional[Path] = None,
-                  cached_only: bool = True) -> dict:
-    """Read cache only. Legacy scanner/cached_only arguments cannot enable scanning."""
+                  output_root: Optional[Path] = None) -> dict:
+    """一键完整流程，跨平台调度。返回结果摘要。
+
+    Args:
+        scanner: find_keys_macos 编译产物路径（macOS 走 C；Windows 不用）
+        data_dir: VCHAT_DATA_DIR 根（产物落到 data_dir/decrypted/）
+        cached_keys: keys.json 缓存（若存在则复用，跳过内存扫描）
+    """
     storage = find_db_storage()
     if not storage:
         raise RuntimeError(
@@ -139,49 +274,89 @@ def full_pipeline(scanner: Path, data_dir: Path,
         )
     dbs = enumerate_dbs(storage)
     if output_root is not None:
-        from .snapshot import source_fingerprint, MAX_FILES
+        from .snapshot import fingerprint, MAX_FILES
         if len(dbs) > MAX_FILES:
             raise RuntimeError('snapshot source database bound exceeded')
-        source_fingerprints = {str(db.relative_to(storage)): source_fingerprint(db) for db in dbs}
+        source_fingerprints = {str(db.relative_to(storage)): fingerprint(db) for db in dbs}
     else:
         source_fingerprints = None
     print(f"▶ 找到 {len(dbs)} 个加密 db @ {storage.parent.name}", file=sys.stderr)
 
-    # Fail closed on unavailable/malformed caches, without overwriting any key file.
-    import re
-    if cached_keys is None or not cached_keys.is_file() or cached_keys.is_symlink():
-        raise RuntimeError('有效密钥缓存不可用；未扫描进程、未修改微信。')
-    try:
-        cached = json.loads(cached_keys.read_text())
-        if not isinstance(cached, dict):
-            raise ValueError()
-    except (OSError, ValueError):
-        raise RuntimeError('密钥缓存无法读取或格式无效；未修改缓存。') from None
-    key_map = {}
-    for db in dbs:
-        rel = str(db.relative_to(storage))
-        key = cached.get(rel) or cached.get(rel.replace("\\", "/"))
-        if isinstance(key, str) and re.fullmatch(r'[0-9a-fA-F]{64}', key):
-            try:
-                valid = crypto.quick_verify_key(db, key)
-            except (OSError, ValueError):
-                valid = False
-            if valid:
-                key_map[str(db)] = key
+    # 复用旧 key
+    key_map: Dict[str, str] = {}
+    if cached_keys and cached_keys.exists():
+        try:
+            cached = json.loads(cached_keys.read_text())
+            print(f"▶ 复用上次 keys（{len(cached)} 个）", file=sys.stderr)
+            for db in dbs:
+                rel = str(db.relative_to(storage))
+                k = cached.get(rel)
+                if k and crypto.quick_verify_key(db, k):
+                    key_map[str(db)] = k
+        except Exception as e:
+            print(f"⚠ 旧 keys 读不出，重新扫: {e}", file=sys.stderr)
+
+    if len(key_map) < len(dbs):
+        pids = find_wechat_pids()
+        if not pids:
+            raise RuntimeError("微信主进程没在运行（启动并登录微信后再试）")
+        print(f"▶ 内存扫描 `x'<key><salt>'` 模式（{len(pids)} 个微信进程）…", file=sys.stderr)
+
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            rel_to_key: Dict[str, str] = {}
+            scan_errors = []
+            for pid in pids:
+                try:
+                    found = run_key_scanner(scanner, pid)
+                    rel_to_key.update(found)
+                except (RuntimeError, PermissionError) as e:
+                    scan_errors.append(f"pid={pid}: {e}")
+            if not rel_to_key and scan_errors:
+                if key_map:
+                    print(f"⚠ 内存扫描不可用（{'；'.join(scan_errors)}）；"
+                          f"缓存密钥已覆盖 {len(key_map)}/{len(dbs)} 个库，跳过扫描继续解密\n"
+                          f"  新增库的密钥可跑 `vchat key` 捕获后重跑解密", file=sys.stderr)
+                else:
+                    raise RuntimeError("；".join(scan_errors)
+                                       + "；新增库可跑 `vchat key` 捕获密钥")
+        elif sys_name == "Windows":
+            from . import find_keys_windows
+            rel_to_key = find_keys_windows.find_keys(pid=pids[0], storage_root=storage)
+        else:
+            raise RuntimeError(f"暂不支持 {sys_name}（仅 macOS / Windows）")
+
+        print(f"  按 salt 匹配 {len(rel_to_key)} 个 db", file=sys.stderr)
+
+        for db in dbs:
+            if str(db) in key_map:
+                continue
+            rel = str(db.relative_to(storage)).replace("\\", "/")
+            k = rel_to_key.get(rel) or rel_to_key.get(str(db.relative_to(storage)))
+            if k and crypto.quick_verify_key(db, k):
+                key_map[str(db)] = k
+
     matched = len(key_map)
-    if not matched:
-        raise RuntimeError('缓存密钥未覆盖任何数据库；已停止，不获取新密钥。')
-    print(f"▶ 仅缓存密钥匹配 {matched}/{len(dbs)} 个库", file=sys.stderr)
+    print(f"▶ 匹配 {matched}/{len(dbs)} 个 db", file=sys.stderr)
+
+    # 保存 keys（按 rel path）
+    rel_keys = {}
+    for db_str, k in key_map.items():
+        rel = str(Path(db_str).relative_to(storage))
+        rel_keys[rel] = k
+
+    if cached_keys:
+        cached_keys.parent.mkdir(parents=True, exist_ok=True)
+        cached_keys.write_text(json.dumps(rel_keys, indent=2))
 
     # 解密所有
     actual_output = output_root if output_root is not None else data_dir / 'decrypted'
     print(f"▶ 解密 → {actual_output}", file=sys.stderr)
-    results = decrypt_all(storage, key_map, actual_output)
+    results = decrypt_all(storage, key_map, actual_output, stable_capture=output_root is not None)
     if source_fingerprints is not None:
         for rel, result in results.items():
-            captured = result.get('stable_capture')
-            if result.get('ok') is True and isinstance(captured, dict):
-                source_fingerprints[rel] = captured['source']
+            if result.get('ok') and result.get('stable_capture'):
+                source_fingerprints[rel] = result['stable_capture']['source']
     ok = sum(1 for v in results.values() if v.get("ok"))
     fail = matched - ok
 
